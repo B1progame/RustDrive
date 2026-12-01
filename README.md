@@ -63,17 +63,26 @@ A Live Stats page with real-time CPU, memory and per-drive read and write throug
 
 ### Copy engine
 
-| Technique | What it does | Why it is faster |
+Every technique below was kept or dropped based on a measurement on real hardware (see [Measured on a real stick](#measured-on-a-real-stick)).
+
+| Technique | What it does | Measured effect |
 |---|---|---|
-| **Parallel workers** | 8 files in flight by default (1 to 64) | Hides per-file latency, the main cost with many small files |
-| **Large blocks** | 1 to 32 MB reads and writes (16 MB default) | Long sequential bursts keep the USB link saturated |
-| **Reader/writer pipeline** | Files of 32 MB and up are read on one thread while written on another | Reading and writing overlap instead of alternating |
-| **Pre-sized files** | The destination size is set before writing | Avoids growing the file cluster by cluster |
-| **Largest first** | Big files are scheduled before small ones | All workers stay busy until the very end |
+| **Parallel workers** | 8 files in flight by default (1 to 64) | 2,000 small files: **21.1 s with 1 task, 9.9 s with 8** |
+| **Two lanes** | 2 workers take big files, the rest take small files, so a flash drive never faces a dozen large writers at once | Neutral on throughput, protects the drive from thrashing |
+| **Direct I/O for large files** | Unbuffered, sector-aligned blocks, no copy through the Windows cache | Large files **80.7 to 88.6 MB/s**, steadier; also keeps RAM free |
+| **Reader/writer pipeline** | Files of 32 MB and up are read on one thread while written on another | Reading and writing overlap |
+| **No pre-size for small files** | Skips an extra metadata write per tiny file (big files are still pre-sized) | 2,000 files: **10.2 s to 7.8 s (-23%)** |
+| **Folder-grouped small files** | Small files are processed in path order | Directory entries land next to each other |
 | **Smart skip** | Files with the same size and timestamp are not copied again | Re-running a copy only moves what changed |
-| **Verify mode** | Hashes while copying, then re-reads the drive and compares | Catches silent write errors, at the cost of speed |
+| **Real verify** | Hashes while copying, then re-reads the file **from the drive itself** (cache bypassed) and compares | Catches write errors a cached read would hide |
+
+Tried and **removed**: Windows' own `CopyFileEx` for small files. It was slower on the test stick (14.9 to 16.5 s against 9.9 s), so it is off.
 
 Also: pause and resume, cancel with cleanup of the partial file, a free-space check before the first byte is written, timestamps preserved, and drag and drop of a file or folder onto the window.
+
+### Honest progress and time remaining
+
+Byte progress lies when big files go first: 90 % of the bytes can be done while tens of thousands of small files are still waiting. RustDrive tracks big files (bytes) and small files (count) separately, measures each lane's recent speed, and reports the slower of the two. If a lane has not produced a measurement yet it says "more than ..." instead of guessing. The ring, the bar and the time left all come from the same model, so they agree. It is still an estimate, and it adapts as the speed changes.
 
 ### Benchmark
 
@@ -126,8 +135,8 @@ A portable `RustDrive-x.y.z-portable.exe` is attached to each release too. Every
 | Mode | Use it when |
 |---|---|
 | **Fast** | Default. Parallel, large blocks, pipelined. |
-| **Standard** | One stream, 1 MB blocks. Gentle on old or slow drives. |
-| **Verify** | The data matters. Every file is read back and checked. |
+| **Standard** | One stream, 1 MB blocks, buffered. Gentle on old or slow drives. |
+| **Verify** | The data matters. Every file is read back from the drive and checked. |
 
 ### Command line
 
@@ -182,7 +191,9 @@ src/
   main.rs      UI shell, pages, state
   fx.rs        design tokens and drawn components (buttons, ring, charts)
   icons.rs     vector icon set, drawn with the painter
-  engine.rs    copy engine
+  engine.rs    copy engine (lanes, direct I/O, verify)
+  aligned.rs   sector-aligned buffers for direct I/O
+  eta.rs       honest time-remaining model
   bench.rs     benchmark and result classification
   stats.rs     live CPU, memory and drive sampler
   drives.rs    drive discovery
@@ -210,28 +221,48 @@ Install [Inno Setup 6](https://jrsoftware.org/isinfo.php), then:
 cargo build --release
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target\release\rustdrive.exe dist\RustDrive.exe
-ISCC.exe /DAppVersion=0.2.0 installer\RustDrive.iss
+ISCC.exe /DAppVersion=0.3.0 installer\RustDrive.iss
 ```
 
-The installer is written to `dist\RustDrive-Setup-0.2.0.exe`.
+The installer is written to `dist\RustDrive-Setup-0.3.0.exe`.
 
 ### Publish a release
 
 The updater looks for an asset named `RustDrive-Setup-*.exe` on the latest release, so keep that name.
 
 ```powershell
-# 1. bump version in Cargo.toml, build, build the installer (above)
+# 1. bump the version in Cargo.toml, build, build the installer (above)
 # 2. tag and publish
-gh release create v0.3.0 dist\RustDrive-Setup-0.3.0.exe --title "RustDrive 0.3.0" --notes "What changed"
+gh release create v0.4.0 dist\RustDrive-Setup-0.4.0.exe --title "RustDrive 0.4.0" --notes "What changed"
 ```
 
 ## Testing
 
-`cargo test` covers the copy engine in all three modes (byte-identical output including a 40 MB file that takes the pipelined path, and a second run that skips everything), the benchmark, the version comparison, and the rule that updates only come from GitHub hosts.
+`cargo test` covers the copy engine in all three modes and with every trick on and off (byte-identical output for sizes that are not sector aligned, exactly aligned, mid-size and pipelined, and a second run that skips everything), the benchmark, the time-remaining model (including the "bytes are done but 40,000 small files remain" case), the version comparison, and the rule that updates only come from GitHub hosts.
 
-On a real run, **47,598 files (1.26 GB) were copied with an identical file count and byte total, and 300 randomly chosen files matched by SHA-256**.
+Real runs:
+
+* **47,598 files (1.26 GB)** copied with an identical file count and byte total, and **300 random files matched by SHA-256**.
+* An in-app update was exercised against the real GitHub release: the update banner appears, and the installer downloads and passes its SHA-256 check.
 
 Set `RUSTDRIVE_FAKE_VERSION=0.1.0` to make the app believe it is older and exercise the update banner.
+
+### Measured on a real stick
+
+SanDisk USB 3.2 Gen1, exFAT, 5 Gbps port. Each number is a repeated run, alternating the order of variants so cache warm-up does not favour any of them.
+
+| Test | Result |
+|---|---|
+| Benchmark, sequential read | **347 MB/s** (the 5 Gbps link) |
+| Benchmark, sequential write | **86 MB/s** (the flash is the limit) |
+| Benchmark, small files, one at a time | **106 files/s** |
+| 230 MB of large files, buffered, 8 tasks | 80.7 MB/s |
+| 230 MB of large files, direct I/O | 88.6 MB/s |
+| 2,000 small files, 1 task | 21.1 s |
+| 2,000 small files, 8 tasks | 9.9 s |
+| 2,000 small files, 8 tasks, no pre-size | 7.8 s |
+
+Large files are capped by the stick's own write speed (about 86 MB/s), so no technique can push them much higher. Tiny files are where the engine makes the biggest difference. Individual runs on a USB stick occasionally stall for several seconds regardless of settings, which is why the comparisons use repeated runs.
 
 ## Honest limits
 

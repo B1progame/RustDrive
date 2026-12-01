@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod aligned;
 mod bench;
 mod drives;
 mod engine;
+mod eta;
 mod fx;
 mod icons;
 mod stats;
@@ -15,6 +17,7 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, Ui,
 };
 use engine::{human_bytes, LogKind, Mode, Options, Phase, Shared};
+use eta::{Eta, EtaTracker};
 use fx::*;
 use icons::Icon;
 use stats::Stats;
@@ -54,6 +57,8 @@ struct Cli {
     start: bool,
     bench: bool,
     no_skip: bool,
+    size: Option<(f32, f32)>,
+    scale: Option<f32>,
 }
 
 fn parse_cli() -> Cli {
@@ -67,6 +72,13 @@ fn parse_cli() -> Cli {
             "--start" => c.start = true,
             "--bench" => c.bench = true,
             "--no-skip" => c.no_skip = true,
+            "--size" => {
+                c.size = it.next().and_then(|v| {
+                    let (w, h) = v.split_once('x')?;
+                    Some((w.parse().ok()?, h.parse().ok()?))
+                })
+            }
+            "--scale" => c.scale = it.next().and_then(|v| v.parse().ok()),
             _ => {}
         }
     }
@@ -87,6 +99,7 @@ struct App {
     threads: usize,
     block_mb: usize,
     skip_unchanged: bool,
+    unbuffered: bool,
     show_opts: bool,
 
     job: Option<Arc<Shared>>,
@@ -98,6 +111,10 @@ struct App {
     last_sample_t: f64,
     last_sample_bytes: u64,
     finish_t: Option<f64>,
+    eta_tr: EtaTracker,
+    eta: Eta,
+    frac_est: f32,
+    last_eta_push: f64,
     log_tab: usize,
     dest_shown: Option<PathBuf>,
     session_bytes: u64,
@@ -131,12 +148,14 @@ fn load_logo_rgba() -> (Vec<u8>, [usize; 2]) {
 }
 
 fn main() -> eframe::Result {
+    let cli = parse_cli();
+    let (win_w, win_h) = cli.size.unwrap_or((1320.0, 880.0));
     let (rgba, size) = load_logo_rgba();
     let icon = egui::IconData { rgba, width: size[0] as u32, height: size[1] as u32 };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustDrive")
-            .with_inner_size([1320.0, 880.0])
+            .with_inner_size([win_w, win_h])
             .with_min_inner_size([1000.0, 700.0])
             .with_decorations(false)
             .with_icon(Arc::new(icon)),
@@ -194,6 +213,9 @@ impl App {
         let logo = ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied(size, &rgba), egui::TextureOptions::LINEAR);
 
         let cli = parse_cli();
+        if let Some(sc) = cli.scale {
+            ctx.set_pixels_per_point(sc);
+        }
         let get = |k: &str| cc.storage.and_then(|s| s.get_string(k));
         let drives = drives::list();
         let mut sel = drives.iter().find(|d| d.removable).map(|d| d.mount.clone());
@@ -226,6 +248,7 @@ impl App {
             threads: get("threads").and_then(|s| s.parse().ok()).unwrap_or(8),
             block_mb: get("block").and_then(|s| s.parse().ok()).unwrap_or(16),
             skip_unchanged: !cli.no_skip && get("skip").map(|s| s == "1").unwrap_or(true),
+            unbuffered: get("unbuffered").map(|s| s == "1").unwrap_or(true),
             show_opts: false,
             job: None,
             last_phase: Phase::Idle,
@@ -236,6 +259,10 @@ impl App {
             last_sample_t: 0.0,
             last_sample_bytes: 0,
             finish_t: None,
+            eta_tr: EtaTracker::default(),
+            eta: Eta::Unknown,
+            frac_est: 0.0,
+            last_eta_push: 0.0,
             log_tab: 0,
             dest_shown: None,
             session_bytes: 0,
@@ -301,7 +328,7 @@ impl App {
             return;
         }
         let shared = Shared::new();
-        let opts = Options { mode: self.mode, threads: self.threads, block_mb: self.block_mb, skip_unchanged: self.skip_unchanged };
+        let opts = Options::new(self.mode, self.threads, self.block_mb, self.skip_unchanged, self.unbuffered);
         engine::start(src, d.mount.clone(), Some(d.free), opts, shared.clone());
         self.job = Some(shared);
         self.last_phase = Phase::Scanning;
@@ -312,6 +339,10 @@ impl App {
         self.last_sample_t = t;
         self.last_sample_bytes = 0;
         self.finish_t = None;
+        self.eta_tr.clear();
+        self.eta = Eta::Unknown;
+        self.frac_est = 0.0;
+        self.last_eta_push = t;
         self.dest_shown = Some(d.mount);
     }
 
@@ -416,6 +447,28 @@ impl App {
             } else {
                 self.speed = 0.0;
             }
+            if ph == Phase::Copying && !job.paused.load(Ordering::Relaxed) && t - self.last_eta_push >= 0.25 {
+                self.last_eta_push = t;
+                self.eta_tr.push(t, job.big_done.load(Ordering::Relaxed), job.small_done.load(Ordering::Relaxed));
+            }
+            if ph == Phase::Copying {
+                self.eta = self.eta_tr.estimate(
+                    job.big_total.load(Ordering::Relaxed),
+                    job.big_done.load(Ordering::Relaxed),
+                    job.small_total.load(Ordering::Relaxed),
+                    job.small_done.load(Ordering::Relaxed),
+                    job.threads_used.load(Ordering::Relaxed) == 1,
+                );
+                // Progress is derived from the same model as the ETA, so ring, bar and time agree.
+                let base = 0.5 * (job.fraction() + job.file_fraction());
+                let est = match self.eta {
+                    Eta::Exact(e) if self.active_secs > 0.0 => (self.active_secs / (self.active_secs + e)) as f32,
+                    _ => base.min(0.1),
+                };
+                self.frac_est = self.frac_est.max(est.min(0.995));
+            } else if ph == Phase::Finished {
+                self.frac_est = 1.0;
+            }
             if ph != self.last_phase {
                 match ph {
                     Phase::Finished => {
@@ -483,6 +536,7 @@ impl eframe::App for App {
         s.set_string("threads", self.threads.to_string());
         s.set_string("block", self.block_mb.to_string());
         s.set_string("skip", if self.skip_unchanged { "1" } else { "0" }.into());
+        s.set_string("unbuffered", if self.unbuffered { "1" } else { "0" }.into());
         s.set_string("autoupdate", if self.auto_update { "1" } else { "0" }.into());
     }
 
@@ -921,15 +975,15 @@ impl App {
         let right_w = 330.0;
         let gap = 24.0;
         let lw = if wide { total - right_w - gap } else { total };
-        ui.horizontal_top(|ui| {
+        ui.row_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(lw, 10.0), Layout::top_down(Align::Min), |ui| {
+            ui.col(lw, |ui| {
                 ui.set_width(lw);
                 ui.spacing_mut().item_spacing.y = 16.0;
                 self.transfer_left(ui, t, lw);
             });
             if wide {
-                ui.allocate_ui_with_layout(vec2(right_w, 10.0), Layout::top_down(Align::Min), |ui| {
+                ui.col(right_w, |ui| {
                     ui.set_width(right_w);
                     ui.spacing_mut().item_spacing.y = 16.0;
                     self.transfer_right(ui, t);
@@ -948,9 +1002,9 @@ impl App {
         card(ui, 0.0, |ui| {
             ui.set_width(lw - 42.0);
             let half = (lw - 42.0 - 56.0) / 2.0;
-            ui.horizontal_top(|ui| {
+            ui.row_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                ui.allocate_ui_with_layout(vec2(half, 10.0), Layout::top_down(Align::Min), |ui| {
+                ui.col(half, |ui| {
                     ui.set_width(half);
                     ui.spacing_mut().item_spacing.y = 8.0;
                     caption(ui, "Source");
@@ -970,9 +1024,11 @@ impl App {
                         }
                     });
                 });
-                let (ar, _) = ui.allocate_exact_size(vec2(56.0, 60.0), Sense::hover());
-                icons::draw(ui.painter(), Icon::Arrow, ar.center() + vec2(0.0, 6.0), 20.0, if running { ACCENT } else { MUTED });
-                ui.allocate_ui_with_layout(vec2(half, 10.0), Layout::top_down(Align::Min), |ui| {
+                ui.col(56.0, |ui| {
+                    let (ar, _) = ui.allocate_exact_size(vec2(56.0, 60.0), Sense::hover());
+                    icons::draw(ui.painter(), Icon::Arrow, ar.center() + vec2(0.0, 6.0), 20.0, if running { ACCENT } else { MUTED });
+                });
+                ui.col(half, |ui| {
                     ui.set_width(half);
                     ui.spacing_mut().item_spacing.y = 8.0;
                     caption(ui, "Target");
@@ -1025,6 +1081,7 @@ impl App {
                                 }
                             });
                             ui.checkbox(&mut self.skip_unchanged, "Skip up-to-date files");
+                            ui.checkbox(&mut self.unbuffered, "Direct I/O for large files");
                         });
                     });
                 });
@@ -1039,7 +1096,7 @@ impl App {
         let job = self.job.clone();
         let phase = job.as_ref().map(|j| j.phase()).unwrap_or(Phase::Idle);
         let active = matches!(phase, Phase::Scanning | Phase::Copying);
-        let frac_t = job.as_ref().map(|j| j.fraction()).unwrap_or(0.0);
+        let frac_t = if phase == Phase::Finished { 1.0 } else if job.is_some() { self.frac_est } else { 0.0 };
         let frac = ui.ctx().animate_value_with_time(Id::new("fraction"), frac_t, 0.3);
         let act_a = ui.ctx().animate_bool_with_time(Id::new("heroactive"), active, 0.4);
         let paused = job.as_ref().map(|j| j.paused.load(Ordering::Relaxed)).unwrap_or(false);
@@ -1079,7 +1136,14 @@ impl App {
                     let tc = match phase { Phase::Finished => GREEN, Phase::Failed => RED, Phase::Cancelled => AMBER, _ => TEXT };
                     ui.label(bold(title, 19.0, tc));
                     let (bd, tb, fd, tf) = job.as_ref().map(|j| (j.bytes_done.load(Ordering::Relaxed), j.total_bytes.load(Ordering::Relaxed), j.files_done.load(Ordering::Relaxed), j.total_files.load(Ordering::Relaxed))).unwrap_or((0, 0, 0, 0));
-                    let eta = if active && frac > 0.02 { format!("  -  {} remaining", fmt_dur(self.active_secs * (1.0 - frac as f64) / frac as f64)) } else if phase == Phase::Finished { format!("  -  {}", fmt_dur(self.active_secs)) } else { String::new() };
+                    let eta = if phase == Phase::Copying && !paused {
+                        match self.eta {
+                            Eta::Exact(e) if e < 3.0 => "  -  a few seconds left".to_string(),
+                            Eta::Exact(e) => format!("  -  about {} left", fmt_dur(e)),
+                            Eta::AtLeast(e) => format!("  -  more than {} left", fmt_dur(e)),
+                            Eta::Unknown => "  -  estimating".to_string(),
+                        }
+                    } else if phase == Phase::Finished { format!("  -  {}", fmt_dur(self.active_secs)) } else { String::new() };
                     ui.label(text(format!("{} of {}  -  {} of {} files{}", human_bytes(bd), human_bytes(tb), fd, tf, eta), 12.5, DIM));
                     progress_bar(ui, ui.available_width(), 7.0, frac, active && !paused, t);
                     let sw = (ui.available_width() - 40.0) / 3.0;
@@ -1243,9 +1307,9 @@ impl App {
         let wide = total >= 980.0;
         let gap = 24.0;
         let lw = if wide { 400.0 } else { total };
-        ui.horizontal_top(|ui| {
+        ui.row_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(lw, 10.0), Layout::top_down(Align::Min), |ui| {
+            ui.col(lw, |ui| {
                 ui.set_width(lw);
                 ui.spacing_mut().item_spacing.y = 16.0;
                 card(ui, if running { 1.0 } else { 0.0 }, |ui| {
@@ -1307,7 +1371,7 @@ impl App {
 
             if wide {
                 let rw = total - lw - gap;
-                ui.allocate_ui_with_layout(vec2(rw, 10.0), Layout::top_down(Align::Min), |ui| {
+                ui.col(rw, |ui| {
                     ui.set_width(rw);
                     ui.spacing_mut().item_spacing.y = 16.0;
                     self.bench_results(ui, t, phase, rd, wr, fps, smb, &wser, &rser);
@@ -1439,10 +1503,10 @@ impl App {
             (Icon::Upload, "Drive write", cd.as_ref().map(|d| format!("{:.1} MB/s", d.write_mbps)).unwrap_or("-".into()), cd.as_ref().map(|d| d.mount.clone()).unwrap_or_default(), cd.as_ref().map(|d| d.write_hist.clone()).unwrap_or_default(), 50.0, VIOLET),
         ];
         for chunk in kpis.chunks(cols) {
-            ui.horizontal_top(|ui| {
+            ui.row_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
                 for (ic, label, value, sub, hist, max, col) in chunk {
-                    ui.allocate_ui_with_layout(vec2(kw, 10.0), Layout::top_down(Align::Min), |ui| {
+                    ui.col(kw, |ui| {
                         ui.set_width(kw);
                         card(ui, 0.0, |ui| {
                             ui.set_width(kw - 42.0);
@@ -1467,9 +1531,9 @@ impl App {
         let rw = 340.0;
         let gap = 24.0;
         let lw = if wide { total - rw - gap } else { total };
-        ui.horizontal_top(|ui| {
+        ui.row_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(vec2(lw, 10.0), Layout::top_down(Align::Min), |ui| {
+            ui.col(lw, |ui| {
                 ui.set_width(lw);
                 card(ui, 0.0, |ui| {
                     ui.set_width(lw - 42.0);
@@ -1504,7 +1568,7 @@ impl App {
                 });
             });
             if wide {
-                ui.allocate_ui_with_layout(vec2(rw, 10.0), Layout::top_down(Align::Min), |ui| {
+                ui.col(rw, |ui| {
                     ui.set_width(rw);
                     self.stats_drive_list(ui, &disks, chosen.as_deref());
                 });
@@ -1616,6 +1680,7 @@ impl App {
                 });
             });
             ui.checkbox(&mut self.skip_unchanged, "Skip files that already exist with the same size and date");
+            ui.checkbox(&mut self.unbuffered, "Direct I/O for large files (steadier writes, recommended)");
             ui.label(text("4 to 8 tasks and 8 to 16 MB blocks suit most flash drives. HDD-style USB disks prefer fewer tasks.", 12.0, MUTED));
         });
         card(ui, 0.0, |ui| {
@@ -1657,22 +1722,23 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(vec2(96.0, 96.0), Sense::hover());
                 ui.painter().image(self.logo.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                 ui.vertical(|ui| {
+                    ui.set_max_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui.label(bold("RustDrive", 22.0, TEXT));
                     ui.label(text(format!("Version {}", updater::CURRENT), 12.5, DIM));
                     ui.add_space(4.0);
                     for s in [
-                        "Parallel workers hide per-file latency, the killer for many small files",
-                        "Large 1 to 32 MB blocks and a reader/writer pipeline keep the USB link busy",
-                        "Destination files are pre-sized and the largest files go first",
+                        "Two lanes: 2 workers for big files, the rest for small files, so a flash drive is never flooded",
+                        "Direct (unbuffered) I/O for large files, with a reader/writer pipeline so reading and writing overlap",
+                        "Small files run in parallel, grouped by folder, without extra metadata writes",
                         "Unchanged files are skipped and timestamps are preserved",
-                        "Verify mode hashes while copying, then re-reads the drive to compare",
+                        "Verify mode reads every file back from the drive itself, bypassing the Windows cache",
                         "The benchmark uses unbuffered, write-through I/O so the Windows cache can't inflate results",
                     ] {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             icons::icon(ui, Icon::Check, 12.0, GREEN);
-                            ui.label(text(s, 12.5, DIM));
+                            ui.add(egui::Label::new(text(s, 12.5, DIM)).wrap());
                         });
                     }
                 });
@@ -1682,5 +1748,53 @@ impl App {
             ui.set_width(ui.available_width());
             ui.label(text("No software can exceed the limit of your port, cable or drive. The benchmark shows where that limit is; many tiny files are mostly limited by the drive itself. Use \"Safely remove\" before unplugging.", 12.5, DIM));
         });
+    }
+}
+
+
+// ---------------------------------------------------------------- deterministic columns
+
+/// Side-by-side columns that all start at the same top-left, regardless of how tall the
+/// other columns are. (egui's own horizontal layouts centre or re-measure children, which
+/// made cards drift vertically on some window sizes.)
+#[derive(Clone, Copy)]
+struct RowState {
+    top: f32,
+    x: f32,
+    bottom: f32,
+}
+
+trait UiExt {
+    fn row_top<R>(&mut self, f: impl FnOnce(&mut Ui) -> R) -> R;
+    fn col<R>(&mut self, w: f32, f: impl FnOnce(&mut Ui) -> R) -> R;
+}
+
+impl UiExt for Ui {
+    fn row_top<R>(&mut self, f: impl FnOnce(&mut Ui) -> R) -> R {
+        let rect = self.available_rect_before_wrap();
+        let mut child = self.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
+        let id = child.id();
+        child.data_mut(|d| d.insert_temp(id, RowState { top: rect.top(), x: rect.left(), bottom: rect.top() }));
+        let r = f(&mut child);
+        let st = child.data(|d| d.get_temp::<RowState>(id)).unwrap_or(RowState { top: rect.top(), x: rect.left(), bottom: rect.top() });
+        let used = Rect::from_min_max(rect.min, pos2(st.x.max(rect.left() + 1.0), st.bottom.max(rect.top() + 1.0)));
+        self.advance_cursor_after_rect(used);
+        r
+    }
+
+    fn col<R>(&mut self, w: f32, f: impl FnOnce(&mut Ui) -> R) -> R {
+        let id = self.id();
+        let mut st = self.data(|d| d.get_temp::<RowState>(id)).unwrap_or_else(|| {
+            let c = self.cursor().min;
+            RowState { top: c.y, x: c.x, bottom: c.y }
+        });
+        let rect = Rect::from_min_size(pos2(st.x, st.top), vec2(w, 100_000.0));
+        let mut c = self.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
+        c.set_width(w);
+        let r = f(&mut c);
+        st.x += w + self.spacing().item_spacing.x;
+        st.bottom = st.bottom.max(c.min_rect().bottom());
+        self.data_mut(|d| d.insert_temp(id, st));
+        r
     }
 }

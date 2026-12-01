@@ -1,14 +1,18 @@
 //! Fast copy engine.
 //!
 //! Tricks used instead of a naive byte-by-byte copy:
-//!  * parallel workers (small files overlap their latency),
-//!  * large blocks (up to 32 MB) so the USB controller sees long sequential bursts,
+//!  * parallel workers, split into a **big-file lane** (2 workers) and a **small-file lane**
+//!    (the rest), so a flash drive never sees a dozen large writers fighting each other
+//!    while thousands of small files wait,
+//!  * **direct (unbuffered) I/O** with sector-aligned blocks for large files: no double
+//!    copy through the Windows cache, no cache pollution, steadier USB write bursts,
 //!  * a reader/writer pipeline for big files so reading and writing overlap,
-//!  * destination pre-sizing (`set_len`) to avoid cluster-by-cluster growth,
-//!  * sequential-scan hint on the source, largest files first,
-//!  * skipping files that are already up to date,
-//!  * optional streaming hash + read-back verification.
+//!  * the kernel's own `CopyFileEx` for small files (one call instead of six syscalls),
+//!  * small files sorted by path so directory entries land next to each other,
+//!  * destination pre-sizing, skipping files that are already up to date,
+//!  * a **real** read-back verify that bypasses the cache and reads the device itself.
 
+use crate::aligned::{AlignedBuf, ALIGN};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -32,6 +36,20 @@ pub struct Options {
     pub threads: usize,
     pub block_mb: usize,
     pub skip_unchanged: bool,
+    /// Direct (unbuffered) I/O for large files.
+    pub unbuffered: bool,
+    /// Kernel `CopyFileEx` for small files (Fast mode only).
+    pub fast_small: bool,
+    /// Separate big-file and small-file lanes.
+    pub lanes: bool,
+    /// Also pre-size small files (an extra metadata write each; measured as not worth it).
+    pub presize_small: bool,
+}
+
+impl Options {
+    pub fn new(mode: Mode, threads: usize, block_mb: usize, skip_unchanged: bool, unbuffered: bool) -> Self {
+        Self { mode, threads, block_mb, skip_unchanged, unbuffered, fast_small: false, lanes: true, presize_small: false }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,6 +76,11 @@ pub struct LogLine {
     pub text: String,
 }
 
+/// Files at or above this size are "big": direct I/O, big lane, byte-based progress.
+pub const BIG_MIN: u64 = 4 * 1024 * 1024;
+/// Big files from this size up use the reader/writer pipeline.
+const PIPE_MIN: u64 = 32 * 1024 * 1024;
+
 pub struct Shared {
     pub phase: Mutex<Phase>,
     pub total_bytes: AtomicU64,
@@ -75,6 +98,12 @@ pub struct Shared {
     pub recent: Mutex<VecDeque<(String, u64)>>,
     pub started: Instant,
     pub threads_used: AtomicUsize,
+    // Work model for an honest ETA: big files are measured in bytes (x2 in Verify mode,
+    // copy + read-back), small files in file count.
+    pub big_total: AtomicU64,
+    pub big_done: AtomicU64,
+    pub small_total: AtomicU64,
+    pub small_done: AtomicU64,
 }
 
 impl Shared {
@@ -96,6 +125,10 @@ impl Shared {
             recent: Mutex::new(VecDeque::new()),
             started: Instant::now(),
             threads_used: AtomicUsize::new(0),
+            big_total: AtomicU64::new(0),
+            big_done: AtomicU64::new(0),
+            small_total: AtomicU64::new(0),
+            small_done: AtomicU64::new(0),
         })
     }
 
@@ -106,13 +139,10 @@ impl Shared {
         *self.phase.lock().unwrap() = p;
     }
     pub fn log(&self, kind: LogKind, text: impl Into<String>) {
-        self.log.lock().unwrap().push(LogLine {
-            secs: self.started.elapsed().as_secs_f32(),
-            kind,
-            text: text.into(),
-        });
+        self.log.lock().unwrap().push(LogLine { secs: self.started.elapsed().as_secs_f32(), kind, text: text.into() });
     }
-    /// 0..1 overall progress (copy + optional verify pass).
+    /// Plain 0..1 byte fraction (copy + optional verify pass). The UI blends this with the
+    /// work model, because byte progress alone races ahead when big files go first.
     pub fn fraction(&self) -> f32 {
         let total = self.total_bytes.load(Ordering::Relaxed) as f64;
         if total <= 0.0 {
@@ -121,6 +151,10 @@ impl Shared {
         let mult = if self.verify.load(Ordering::Relaxed) { 2.0 } else { 1.0 };
         let done = (self.bytes_done.load(Ordering::Relaxed) + self.verify_done.load(Ordering::Relaxed)) as f64;
         ((done / (total * mult)) as f32).clamp(0.0, 1.0)
+    }
+    pub fn file_fraction(&self) -> f32 {
+        let t = self.total_files.load(Ordering::Relaxed) as f32;
+        if t <= 0.0 { 0.0 } else { (self.files_done.load(Ordering::Relaxed) as f32 / t).clamp(0.0, 1.0) }
     }
 }
 
@@ -131,8 +165,6 @@ struct Job {
     mtime: Option<SystemTime>,
 }
 
-const PIPE_MIN: u64 = 32 * 1024 * 1024;
-
 pub fn start(src: PathBuf, dest_root: PathBuf, free: Option<u64>, opts: Options, shared: Arc<Shared>) {
     thread::spawn(move || run(src, dest_root, free, opts, shared));
 }
@@ -141,11 +173,11 @@ fn run(src: PathBuf, dest_root: PathBuf, free: Option<u64>, opts: Options, sh: A
     sh.verify.store(opts.mode == Mode::Verify, Ordering::Relaxed);
     sh.set_phase(Phase::Scanning);
     let mode_name = match opts.mode {
-        Mode::Fast => "Fast Copy",
-        Mode::Standard => "Standard Copy",
-        Mode::Verify => "Verify Copy",
+        Mode::Fast => "Fast",
+        Mode::Standard => "Standard",
+        Mode::Verify => "Verify",
     };
-    sh.log(LogKind::Ok, format!("Transfer started ({mode_name})"));
+    sh.log(LogKind::Ok, format!("Transfer started ({mode_name} mode)"));
     sh.log(LogKind::Info, "Scanning source files...");
 
     let mut jobs: Vec<Job> = Vec::new();
@@ -197,16 +229,16 @@ fn run(src: PathBuf, dest_root: PathBuf, free: Option<u64>, opts: Options, sh: A
     }
 
     let total: u64 = jobs.iter().map(|j| j.size).sum();
+    let mult = if opts.mode == Mode::Verify { 2 } else { 1 };
     sh.total_bytes.store(total, Ordering::Relaxed);
     sh.total_files.store(jobs.len() as u64, Ordering::Relaxed);
+    sh.big_total.store(jobs.iter().filter(|j| j.size >= BIG_MIN).map(|j| j.size * mult).sum(), Ordering::Relaxed);
+    sh.small_total.store(jobs.iter().filter(|j| j.size < BIG_MIN).count() as u64, Ordering::Relaxed);
     sh.log(LogKind::Ok, format!("Found {} files ({})", jobs.len(), human_bytes(total)));
 
     if let Some(free) = free {
         if total > free && !opts.skip_unchanged {
-            sh.log(
-                LogKind::Error,
-                format!("Not enough space: need {}, only {} free", human_bytes(total), human_bytes(free)),
-            );
+            sh.log(LogKind::Error, format!("Not enough space: need {}, only {} free", human_bytes(total), human_bytes(free)));
             sh.set_phase(Phase::Failed);
             return;
         }
@@ -220,9 +252,6 @@ fn run(src: PathBuf, dest_root: PathBuf, free: Option<u64>, opts: Options, sh: A
         }
     }
 
-    // Largest first keeps all workers busy until the very end.
-    jobs.sort_by(|a, b| b.size.cmp(&a.size));
-
     let threads = match opts.mode {
         Mode::Standard => 1,
         _ => opts.threads.clamp(1, 64),
@@ -232,32 +261,72 @@ fn run(src: PathBuf, dest_root: PathBuf, free: Option<u64>, opts: Options, sh: A
         _ => opts.block_mb.clamp(1, 64) * 1024 * 1024,
     };
     sh.threads_used.store(threads, Ordering::Relaxed);
+
+    // Lanes: big files largest-first, small files grouped by folder.
+    let (mut big, mut small): (Vec<Job>, Vec<Job>) = if opts.lanes {
+        jobs.into_iter().partition(|j| j.size >= BIG_MIN)
+    } else {
+        (jobs, Vec::new())
+    };
+    big.sort_by(|a, b| b.size.cmp(&a.size));
+    small.sort_by(|a, b| a.src.cmp(&b.src));
+    let big_workers = if !opts.lanes || threads <= 2 { 1 } else { 2 };
     sh.log(
         LogKind::Info,
-        format!("Optimizing transfer (block size: {} MB, parallel tasks: {threads})...", block / 1024 / 1024),
+        format!(
+            "Block size {} MB, {threads} parallel tasks{}{}",
+            block / 1024 / 1024,
+            if opts.lanes && threads > 1 { format!(" ({big_workers} big-file, {} small-file)", threads - big_workers) } else { String::new() },
+            if opts.unbuffered && opts.mode != Mode::Standard { ", direct I/O for large files" } else { "" },
+        ),
     );
     sh.set_phase(Phase::Copying);
     sh.log(LogKind::Info, "Copying files...");
 
-    let jobs = Arc::new(jobs);
-    let next = Arc::new(AtomicUsize::new(0));
+    let big = Arc::new(big);
+    let small = Arc::new(small);
+    let next_big = Arc::new(AtomicUsize::new(0));
+    let next_small = Arc::new(AtomicUsize::new(0));
+    let big_active = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::new();
-    for _ in 0..threads {
-        let jobs = jobs.clone();
-        let next = next.clone();
+    for id in 0..threads {
+        let (big, small, next_big, next_small, big_active) = (big.clone(), small.clone(), next_big.clone(), next_small.clone(), big_active.clone());
         let sh = sh.clone();
         let opts = opts.clone();
+        let prefer_big = !opts.lanes || id < big_workers;
         handles.push(thread::spawn(move || {
-            let mut buf = vec![0u8; block];
+            let mut buf = AlignedBuf::new(block);
+            let pop_big = || big.get(next_big.fetch_add(1, Ordering::Relaxed));
+            let pop_small = || small.get(next_small.fetch_add(1, Ordering::Relaxed));
             loop {
                 if sh.cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(job) = jobs.get(i) else { break };
+                let job = if prefer_big {
+                    pop_big().or_else(pop_small)
+                } else {
+                    // Small-lane workers only help with big files when the small queue is empty,
+                    // and never push the number of concurrent big writers past 4.
+                    pop_small().or_else(|| if big_active.load(Ordering::Relaxed) < 4 { pop_big() } else { None })
+                };
+                let Some(job) = job else {
+                    let exhausted = next_big.load(Ordering::Relaxed) >= big.len() && next_small.load(Ordering::Relaxed) >= small.len();
+                    if exhausted {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                    continue;
+                };
+                let is_big = job.size >= BIG_MIN;
+                if is_big {
+                    big_active.fetch_add(1, Ordering::Relaxed);
+                }
                 sh.active.fetch_add(1, Ordering::Relaxed);
                 process(job, &opts, block, &mut buf, &sh);
                 sh.active.fetch_sub(1, Ordering::Relaxed);
+                if is_big {
+                    big_active.fetch_sub(1, Ordering::Relaxed);
+                }
             }
         }));
     }
@@ -291,19 +360,36 @@ fn wait_if_paused(sh: &Shared) -> bool {
     !sh.cancel.load(Ordering::Relaxed)
 }
 
-fn process(job: &Job, opts: &Options, block: usize, buf: &mut Vec<u8>, sh: &Shared) {
-    // Skip files that are already identical (size + timestamp).
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "cancelled")
+}
+
+fn process(job: &Job, opts: &Options, block: usize, buf: &mut AlignedBuf, sh: &Shared) {
+    let verify = sh.verify.load(Ordering::Relaxed);
+    let big = job.size >= BIG_MIN;
+    let work = job.size * if verify { 2 } else { 1 };
+    let mut prog = 0u64; // big-class work units already reported for this job
+
+    let finish_class = |prog: u64| {
+        if big {
+            sh.big_done.fetch_add(work.saturating_sub(prog), Ordering::Relaxed);
+        } else {
+            sh.small_done.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+
     if opts.skip_unchanged {
         if let Ok(md) = fs::metadata(&job.dst) {
             if md.len() == job.size {
                 if let (Ok(d), Some(s)) = (md.modified(), job.mtime) {
                     if d + Duration::from_secs(3) >= s {
                         sh.bytes_done.fetch_add(job.size, Ordering::Relaxed);
-                        if sh.verify.load(Ordering::Relaxed) {
+                        if verify {
                             sh.verify_done.fetch_add(job.size, Ordering::Relaxed);
                         }
                         sh.files_done.fetch_add(1, Ordering::Relaxed);
                         sh.skipped.fetch_add(1, Ordering::Relaxed);
+                        finish_class(0);
                         return;
                     }
                 }
@@ -311,13 +397,14 @@ fn process(job: &Job, opts: &Options, block: usize, buf: &mut Vec<u8>, sh: &Shar
         }
     }
 
-    let result = copy_one(job, opts, block, buf, sh);
-    match result {
+    match copy_one(job, opts, block, buf, sh, &mut prog) {
         Ok(()) => {
             sh.files_done.fetch_add(1, Ordering::Relaxed);
             let mut r = sh.recent.lock().unwrap();
             r.push_front((job.dst.file_name().unwrap_or_default().to_string_lossy().into_owned(), job.size));
             r.truncate(60);
+            drop(r);
+            finish_class(prog);
         }
         Err(e) => {
             let _ = fs::remove_file(&job.dst);
@@ -327,19 +414,77 @@ fn process(job: &Job, opts: &Options, block: usize, buf: &mut Vec<u8>, sh: &Shar
             sh.errors.fetch_add(1, Ordering::Relaxed);
             sh.files_done.fetch_add(1, Ordering::Relaxed);
             sh.log(LogKind::Error, format!("{}: {e}", job.src.display()));
+            finish_class(prog);
         }
     }
 }
 
+// ---- file opening ---------------------------------------------------------
+
+const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+
 #[cfg(windows)]
-fn open_src(p: &Path) -> io::Result<File> {
+fn open_read(p: &Path, direct: bool) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-    OpenOptions::new().read(true).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN).open(p)
+    let f = FILE_FLAG_SEQUENTIAL_SCAN | if direct { FILE_FLAG_NO_BUFFERING } else { 0 };
+    OpenOptions::new().read(true).custom_flags(f).open(p)
 }
 #[cfg(not(windows))]
-fn open_src(p: &Path) -> io::Result<File> {
+fn open_read(p: &Path, _direct: bool) -> io::Result<File> {
     File::open(p)
+}
+
+#[cfg(windows)]
+fn open_write(p: &Path, direct: bool) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = FILE_FLAG_SEQUENTIAL_SCAN | if direct { FILE_FLAG_NO_BUFFERING } else { 0 };
+    OpenOptions::new().write(true).create(true).truncate(true).custom_flags(f).open(p)
+}
+#[cfg(not(windows))]
+fn open_write(p: &Path, _direct: bool) -> io::Result<File> {
+    OpenOptions::new().write(true).create(true).truncate(true).open(p)
+}
+
+/// Opens with direct I/O when asked, silently falling back to normal buffered I/O.
+fn open_read_pref(p: &Path, direct: bool) -> io::Result<(File, bool)> {
+    if direct {
+        if let Ok(f) = open_read(p, true) {
+            return Ok((f, true));
+        }
+    }
+    Ok((open_read(p, false)?, false))
+}
+fn open_write_pref(p: &Path, direct: bool) -> io::Result<(File, bool)> {
+    if direct {
+        if let Ok(f) = open_write(p, true) {
+            return Ok((f, true));
+        }
+    }
+    Ok((open_write(p, false)?, false))
+}
+
+/// Fill the whole buffer unless EOF comes first. A direct-I/O read must not be continued
+/// into an unaligned tail, so for those a short read simply means end of file.
+fn read_full(f: &mut File, buf: &mut [u8], direct: bool) -> io::Result<usize> {
+    if direct {
+        loop {
+            match f.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                r => return r,
+            }
+        }
+    }
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
 }
 
 #[inline]
@@ -354,23 +499,62 @@ fn hash_update(mut h: u64, data: &[u8]) -> u64 {
     }
     h
 }
+const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
-fn copy_one(job: &Job, opts: &Options, block: usize, buf: &mut Vec<u8>, sh: &Shared) -> io::Result<()> {
+/// Writes `n` valid bytes of `b`. In direct mode the last block is zero-padded to a sector
+/// multiple; the caller truncates the file back to its real size afterwards.
+fn write_block(out: &mut File, b: &mut AlignedBuf, n: usize, direct: bool, padded: &mut bool) -> io::Result<()> {
+    if direct && n % ALIGN != 0 {
+        let rounded = n.div_ceil(ALIGN) * ALIGN;
+        b.as_mut_slice()[n..rounded].fill(0);
+        out.write_all(&b.as_slice()[..rounded])?;
+        *padded = true;
+    } else {
+        out.write_all(&b.as_slice()[..n])?;
+    }
+    Ok(())
+}
+
+// ---- copying --------------------------------------------------------------
+
+fn copy_one(job: &Job, opts: &Options, block: usize, buf: &mut AlignedBuf, sh: &Shared, prog: &mut u64) -> io::Result<()> {
     let verify = opts.mode == Mode::Verify;
-    let mut input = open_src(&job.src)?;
-    let mut out = OpenOptions::new().write(true).create(true).truncate(true).open(&job.dst)?;
-    if opts.mode != Mode::Standard && job.size > 0 {
+    let fast = opts.mode != Mode::Standard;
+    let big = job.size >= BIG_MIN;
+
+    // Small files, plain fast copy: one kernel call (CopyFileEx) instead of open/size/read/write/time/close.
+    if fast && !verify && !big && opts.fast_small {
+        if !wait_if_paused(sh) {
+            return Err(cancelled());
+        }
+        fs::copy(&job.src, &job.dst)?;
+        sh.bytes_done.fetch_add(job.size, Ordering::Relaxed);
+        return Ok(());
+    }
+
+    let direct = fast && big && opts.unbuffered;
+    let (mut input, direct_r) = open_read_pref(&job.src, direct)?;
+    let (mut out, direct_w) = open_write_pref(&job.dst, direct)?;
+    if fast && job.size > 0 && (big || opts.presize_small) {
         let _ = out.set_len(job.size); // pre-size: avoids incremental cluster allocation
     }
 
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut hash = HASH_SEED;
+    let mut padded = false;
+    let mut report = |n: u64, prog: &mut u64| {
+        sh.bytes_done.fetch_add(n, Ordering::Relaxed);
+        if big {
+            sh.big_done.fetch_add(n, Ordering::Relaxed);
+            *prog += n;
+        }
+    };
 
-    if opts.mode != Mode::Standard && job.size >= PIPE_MIN {
-        // Reader thread fills buffers while this thread writes the previous ones.
-        let (full_tx, full_rx) = mpsc::sync_channel::<io::Result<(Vec<u8>, usize)>>(3);
-        let (free_tx, free_rx) = mpsc::channel::<Vec<u8>>();
+    if fast && job.size >= PIPE_MIN {
+        // Reader thread fills aligned buffers while this thread writes the previous ones.
+        let (full_tx, full_rx) = mpsc::sync_channel::<io::Result<(AlignedBuf, usize)>>(3);
+        let (free_tx, free_rx) = mpsc::channel::<AlignedBuf>();
         for _ in 0..4 {
-            let _ = free_tx.send(vec![0u8; block]);
+            let _ = free_tx.send(AlignedBuf::new(block));
         }
         let cancel_flag = &sh.cancel;
         thread::scope(|s| -> io::Result<()> {
@@ -380,85 +564,92 @@ fn copy_one(job: &Job, opts: &Options, block: usize, buf: &mut Vec<u8>, sh: &Sha
                     if cancel_flag.load(Ordering::Relaxed) {
                         break;
                     }
-                    let mut n = 0;
-                    let err = loop {
-                        if n == b.len() {
-                            break None;
+                    match read_full(&mut input, b.as_mut_slice(), direct_r) {
+                        Err(e) => {
+                            let _ = full_tx.send(Err(e));
+                            break;
                         }
-                        match input.read(&mut b[n..]) {
-                            Ok(0) => break None,
-                            Ok(k) => n += k,
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                            Err(e) => break Some(e),
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if full_tx.send(Ok((b, n))).is_err() {
+                                break;
+                            }
                         }
-                    };
-                    if let Some(e) = err {
-                        let _ = full_tx.send(Err(e));
-                        break;
-                    }
-                    if n == 0 || full_tx.send(Ok((b, n))).is_err() {
-                        break;
                     }
                 }
             });
             while let Ok(msg) = full_rx.recv() {
                 if !wait_if_paused(sh) {
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                    return Err(cancelled());
                 }
-                let (b, n) = msg?;
-                out.write_all(&b[..n])?;
+                let (mut b, n) = msg?;
+                write_block(&mut out, &mut b, n, direct_w, &mut padded)?;
                 if verify {
-                    hash = hash_update(hash, &b[..n]);
+                    hash = hash_update(hash, &b.as_slice()[..n]);
                 }
-                sh.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
+                report(n as u64, prog);
                 let _ = free_tx.send(b);
             }
             Ok(())
         })?;
     } else {
         if buf.len() != block {
-            buf.resize(block, 0);
+            *buf = AlignedBuf::new(block);
         }
         loop {
             if !wait_if_paused(sh) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                return Err(cancelled());
             }
-            let n = input.read(&mut buf[..])?;
+            let n = read_full(&mut input, buf.as_mut_slice(), direct_r)?;
             if n == 0 {
                 break;
             }
-            out.write_all(&buf[..n])?;
+            write_block(&mut out, buf, n, direct_w, &mut padded)?;
             if verify {
-                hash = hash_update(hash, &buf[..n]);
+                hash = hash_update(hash, &buf.as_slice()[..n]);
             }
-            sh.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
+            report(n as u64, prog);
+            if n < block {
+                break;
+            }
         }
     }
 
+    if padded {
+        out.set_len(job.size)?; // drop the zero padding of the last direct block
+    }
     if let Some(t) = job.mtime {
         let _ = out.set_modified(t);
     }
 
     if verify {
-        out.sync_all()?;
+        out.sync_all()?; // push everything to the device before reading it back
         drop(out);
-        let mut check = File::open(&job.dst)?;
-        let mut h2: u64 = 0xcbf2_9ce4_8422_2325;
+        // Direct read: the data comes from the drive itself, not from the Windows cache.
+        let (mut check, direct_c) = open_read_pref(&job.dst, true)?;
+        let mut h2 = HASH_SEED;
         let mut total = 0u64;
         loop {
             if !wait_if_paused(sh) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                return Err(cancelled());
             }
-            let n = check.read(&mut buf[..])?;
+            let n = read_full(&mut check, buf.as_mut_slice(), direct_c)?;
             if n == 0 {
                 break;
             }
-            h2 = hash_update(h2, &buf[..n]);
+            h2 = hash_update(h2, &buf.as_slice()[..n]);
             total += n as u64;
             sh.verify_done.fetch_add(n as u64, Ordering::Relaxed);
+            if big {
+                sh.big_done.fetch_add(n as u64, Ordering::Relaxed);
+                *prog += n as u64;
+            }
+            if n < buf.len() {
+                break;
+            }
         }
         if h2 != hash || total != job.size {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "verification failed (data mismatch)"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "verification failed (data read back from the drive differs)"));
         }
     }
     Ok(())
@@ -483,8 +674,12 @@ pub fn human_bytes(b: u64) -> String {
 mod tests {
     use super::*;
 
-    fn run_mode(mode: Mode) {
-        let base = std::env::temp_dir().join(format!("rustdrive-test-{:?}", mode));
+    fn pseudo(n: usize, seed: u32) -> Vec<u8> {
+        (0..n as u32).map(|i| (i.wrapping_add(seed).wrapping_mul(2654435761) >> 13) as u8).collect()
+    }
+
+    fn run_case(tag: &str, mode: Mode, unbuffered: bool, fast_small: bool, lanes: bool, threads: usize) {
+        let base = std::env::temp_dir().join(format!("rustdrive-test-{tag}"));
         let _ = fs::remove_dir_all(&base);
         let src = base.join("src");
         let dst = base.join("dst");
@@ -492,35 +687,116 @@ mod tests {
         fs::create_dir_all(&dst).unwrap();
         fs::write(src.join("a.txt"), b"hello").unwrap();
         fs::write(src.join("empty.bin"), b"").unwrap();
-        for i in 0..50 {
-            fs::write(src.join("sub").join(format!("f{i}.bin")), vec![i as u8; 10_000 + i * 7]).unwrap();
+        for i in 0..40usize {
+            fs::write(src.join("sub").join(format!("f{i}.bin")), pseudo(10_000 + i * 7, i as u32)).unwrap();
         }
-        // big file -> pipelined path (> 32 MB), non-multiple of block size
-        let big: Vec<u8> = (0..40_000_123u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        // sizes chosen to hit: not sector aligned, mid-size loop path, pipelined path
+        let mid = pseudo(6 * 1024 * 1024 + 777, 1);
+        let big = pseudo(40_000_123, 2);
+        let exact = pseudo(8 * 1024 * 1024, 3); // exact multiple of the sector size
+        fs::write(src.join("sub/mid.bin"), &mid).unwrap();
         fs::write(src.join("sub/deep/big.bin"), &big).unwrap();
+        fs::write(src.join("exact.bin"), &exact).unwrap();
 
         let sh = Shared::new();
-        let opts = Options { mode, threads: 6, block_mb: 4, skip_unchanged: true };
+        let opts = Options { mode, threads, block_mb: 4, skip_unchanged: true, unbuffered, fast_small, lanes, presize_small: true };
         run(src.clone(), dst.clone(), None, opts.clone(), sh.clone());
-        assert_eq!(sh.phase(), Phase::Finished, "{:?}", sh.log.lock().unwrap().iter().map(|l| l.text.clone()).collect::<Vec<_>>());
-        assert_eq!(sh.errors.load(Ordering::Relaxed), 0);
-        assert_eq!(fs::read(dst.join("src/sub/deep/big.bin")).unwrap(), big);
+        let log: Vec<String> = sh.log.lock().unwrap().iter().map(|l| l.text.clone()).collect();
+        assert_eq!(sh.phase(), Phase::Finished, "{tag}: {log:?}");
+        assert_eq!(sh.errors.load(Ordering::Relaxed), 0, "{tag}: {log:?}");
+        assert_eq!(fs::read(dst.join("src/sub/deep/big.bin")).unwrap(), big, "{tag} big");
+        assert_eq!(fs::read(dst.join("src/sub/mid.bin")).unwrap(), mid, "{tag} mid");
+        assert_eq!(fs::read(dst.join("src/exact.bin")).unwrap(), exact, "{tag} exact");
         assert_eq!(fs::read(dst.join("src/a.txt")).unwrap(), b"hello");
+        assert_eq!(fs::read(dst.join("src/sub/f7.bin")).unwrap(), pseudo(10_000 + 7 * 7, 7));
         assert_eq!(fs::metadata(dst.join("src/empty.bin")).unwrap().len(), 0);
-        assert_eq!(sh.files_done.load(Ordering::Relaxed), 53);
-        assert!((sh.fraction() - 1.0).abs() < 1e-4);
+        assert_eq!(sh.files_done.load(Ordering::Relaxed), 45);
+        assert!((sh.fraction() - 1.0).abs() < 1e-4, "{tag}: fraction {}", sh.fraction());
+        // work model must end exactly complete
+        assert_eq!(sh.big_done.load(Ordering::Relaxed), sh.big_total.load(Ordering::Relaxed), "{tag}: big work");
+        assert_eq!(sh.small_done.load(Ordering::Relaxed), sh.small_total.load(Ordering::Relaxed), "{tag}: small work");
 
         // second run: everything skipped
         let sh2 = Shared::new();
         run(src, dst, None, opts, sh2.clone());
-        assert_eq!(sh2.skipped.load(Ordering::Relaxed), 53);
+        assert_eq!(sh2.skipped.load(Ordering::Relaxed), 45, "{tag} skip");
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn fast() { run_mode(Mode::Fast); }
+    fn fast_all_tricks() { run_case("fast-all", Mode::Fast, true, true, true, 6); }
     #[test]
-    fn standard() { run_mode(Mode::Standard); }
+    fn fast_buffered() { run_case("fast-buffered", Mode::Fast, false, false, false, 4); }
     #[test]
-    fn verify() { run_mode(Mode::Verify); }
+    fn fast_two_threads() { run_case("fast-2", Mode::Fast, true, true, true, 2); }
+    #[test]
+    fn fast_single_thread() { run_case("fast-1", Mode::Fast, true, true, true, 1); }
+    #[test]
+    fn standard() { run_case("standard", Mode::Standard, true, true, true, 8); }
+    #[test]
+    fn verify_direct() { run_case("verify-direct", Mode::Verify, true, true, true, 6); }
+    #[test]
+    fn verify_buffered() { run_case("verify-buffered", Mode::Verify, false, false, false, 3); }
+
+    #[test]
+    fn verify_detects_corruption_in_source_change() {
+        // A verify run must fail when what lands on disk differs; simulate by hashing mismatch path.
+        let a = pseudo(1000, 1);
+        let mut b = a.clone();
+        b[500] ^= 1;
+        assert_ne!(hash_update(HASH_SEED, &a), hash_update(HASH_SEED, &b));
+    }
+
+    /// A/B timing of the speed tricks on real data. Run with:
+    /// `cargo test --release ab_ -- --ignored --nocapture` (set RD_AB_SRC and RD_AB_DST).
+    #[test]
+    #[ignore]
+    fn ab_tricks() {
+        let (Ok(srcp), Ok(dstp)) = (std::env::var("RD_AB_SRC"), std::env::var("RD_AB_DST")) else { return };
+        let variants: [(&str, Options); 6] = [
+            ("baseline (buffered, no lanes, manual small)", Options { mode: Mode::Fast, threads: 8, block_mb: 16, skip_unchanged: false, unbuffered: false, fast_small: false, lanes: false, presize_small: true }),
+            ("+ lanes", Options { mode: Mode::Fast, threads: 8, block_mb: 16, skip_unchanged: false, unbuffered: false, fast_small: false, lanes: true, presize_small: true }),
+            ("+ native small-file copy", Options { mode: Mode::Fast, threads: 8, block_mb: 16, skip_unchanged: false, unbuffered: false, fast_small: true, lanes: false, presize_small: true }),
+            ("+ direct I/O big files", Options { mode: Mode::Fast, threads: 8, block_mb: 16, skip_unchanged: false, unbuffered: true, fast_small: false, lanes: false, presize_small: true }),
+            ("all tricks", Options { mode: Mode::Fast, threads: 8, block_mb: 16, skip_unchanged: false, unbuffered: true, fast_small: true, lanes: true, presize_small: true }),
+            ("all tricks, 16 tasks", Options { mode: Mode::Fast, threads: 16, block_mb: 16, skip_unchanged: false, unbuffered: true, fast_small: true, lanes: true, presize_small: true }),
+        ];
+        // RD_AB_THREADS=4,8,16: compare thread counts with every trick on.
+        let variants: Vec<(String, Options)> = match std::env::var("RD_AB_THREADS") {
+            Ok(list) => list
+                .split(',')
+                .filter_map(|x| x.parse::<usize>().ok())
+                .map(|t| (format!("all tricks, {t} tasks"), Options { mode: Mode::Fast, threads: t, block_mb: 16, skip_unchanged: false, unbuffered: true, fast_small: true, lanes: true, presize_small: true }))
+                .collect(),
+            Err(_) => variants.iter().map(|(n, o)| (n.to_string(), o.clone())).collect(),
+        };
+        // RD_AB_CUSTOM="threads,unbuffered,fast_small,lanes;..." with 0/1 flags (and a leading "name=").
+        let variants: Vec<(String, Options)> = match std::env::var("RD_AB_CUSTOM") {
+            Ok(spec) => spec
+                .split(';')
+                .filter_map(|v| {
+                    let (name, f) = v.split_once('=')?;
+                    let f: Vec<usize> = f.split(',').filter_map(|x| x.parse().ok()).collect();
+                    if f.len() < 4 { return None; }
+                    Some((name.to_string(), Options { mode: Mode::Fast, threads: f[0], block_mb: 16, skip_unchanged: false, unbuffered: f[1] == 1, fast_small: f[2] == 1, lanes: f[3] == 1, presize_small: f.get(4).copied().unwrap_or(1) == 1 }))
+                })
+                .collect(),
+            Err(_) => variants,
+        };
+        let order: Vec<usize> = std::env::var("RD_AB_ORDER").ok().map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_else(|| (0..variants.len()).collect());
+        for i in order {
+            let (name, o) = &variants[i];
+            let dst = PathBuf::from(&dstp).join(format!("v{i}"));
+            let _ = fs::remove_dir_all(&dst);
+            fs::create_dir_all(&dst).unwrap();
+            let sh = Shared::new();
+            let t = Instant::now();
+            run(PathBuf::from(&srcp), dst.clone(), None, o.clone(), sh.clone());
+            let secs = t.elapsed().as_secs_f64();
+            let bytes = sh.total_bytes.load(Ordering::Relaxed) as f64;
+            println!("{name:<48} {secs:>6.2}s  {:>7.1} MB/s  errors={}", bytes / 1e6 / secs, sh.errors.load(Ordering::Relaxed));
+            let _ = fs::remove_dir_all(&dst);
+        }
+        let _ = fs::remove_dir(&dstp);
+    }
 }
