@@ -43,6 +43,14 @@ pub fn new_state() -> Shared {
     Arc::new(Mutex::new(UpdateState::Idle))
 }
 
+/// Remove installers left in TEMP by an earlier update. The installer that is still running
+/// cannot delete itself, so the next start tidies up (a locked file is simply skipped).
+pub fn cleanup_old() {
+    thread::spawn(|| {
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("RustDriveUpdate"));
+    });
+}
+
 /// Version shown to the updater. `RUSTDRIVE_FAKE_VERSION` lets us test the update flow.
 pub fn current_version() -> String {
     std::env::var("RUSTDRIVE_FAKE_VERSION").unwrap_or_else(|_| CURRENT.to_string())

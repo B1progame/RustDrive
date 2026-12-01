@@ -212,6 +212,7 @@ impl App {
         let (rgba, size) = load_logo_rgba();
         let logo = ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied(size, &rgba), egui::TextureOptions::LINEAR);
 
+        updater::cleanup_old();
         let cli = parse_cli();
         if let Some(sc) = cli.scale {
             ctx.set_pixels_per_point(sc);
