@@ -57,6 +57,10 @@ A Live Stats page with real-time CPU, memory and per-drive read and write throug
 <td width="50%"><img src="docs/screenshots/benchmark.png" alt="Benchmark page"><br><sub><b>Benchmark.</b> Sequential read and write plus small files, with a port comparison.</sub></td>
 <td width="50%"><img src="docs/screenshots/devices.png" alt="Devices page"><br><sub><b>Devices.</b> Removable drives appear the moment you plug them in.</sub></td>
 </tr>
+<tr>
+<td width="50%"><img src="docs/screenshots/transfer-pack.png" alt="Pack mode finishing 47,598 files in 2 seconds"><br><sub><b>Pack mode.</b> The same 47,598 files as one archive: 2 s, 543 MB/s average (warm cache, internal disk).</sub></td>
+<td width="50%"><img src="docs/screenshots/settings.png" alt="Settings page"><br><sub><b>Settings.</b> Engine options and updates.</sub></td>
+</tr>
 </table>
 
 ## Features
@@ -71,12 +75,14 @@ Every technique below was kept or dropped based on a measurement on real hardwar
 | **Two lanes** | 2 workers take big files, the rest take small files, so a flash drive never faces a dozen large writers at once | Neutral on throughput, protects the drive from thrashing |
 | **Direct I/O for large files** | Unbuffered, sector-aligned blocks, no copy through the Windows cache | Large files **80.7 to 88.6 MB/s**, steadier; also keeps RAM free |
 | **Reader/writer pipeline** | Files of 32 MB and up are read on one thread while written on another | Reading and writing overlap |
-| **No pre-size for small files** | Skips an extra metadata write per tiny file (big files are still pre-sized) | 2,000 files: **10.2 s to 7.8 s (-23%)** |
+| **No pre-size for small files** | Skips an extra metadata write per tiny file (big files are still pre-sized) | 2,000 files on a USB stick: **10.2 s to 7.8 s (-23%)** |
+| **Native copy for small files on internal disks** | Lets Windows' own `CopyFileEx` copy tiny files when the target is not a USB drive | **~6,000 files/s versus ~1,800 files/s** for any open/write/close sequence of our own |
+| **Pack mode** | Streams everything into one store-only `.zip` as a single sequential write (no per-file creation at all) | 47,598 files: **3.7 to 5.3 s versus 11 to 16 s** for the fastest regular copy |
 | **Folder-grouped small files** | Small files are processed in path order | Directory entries land next to each other |
 | **Smart skip** | Files with the same size and timestamp are not copied again | Re-running a copy only moves what changed |
 | **Real verify** | Hashes while copying, then re-reads the file **from the drive itself** (cache bypassed) and compares | Catches write errors a cached read would hide |
 
-Tried and **removed**: Windows' own `CopyFileEx` for small files. It was slower on the test stick (14.9 to 16.5 s against 9.9 s), so it is off.
+`CopyFileEx` is chosen by target: it was 3x faster on an internal disk but slower on the test USB stick (14.9 to 16.5 s against 9.9 s), so USB targets use the lean manual path.
 
 Also: pause and resume, cancel with cleanup of the partial file, a free-space check before the first byte is written, timestamps preserved, and drag and drop of a file or folder onto the window.
 
@@ -108,10 +114,10 @@ Processor load, memory use, and read and write throughput for any drive, sampled
 
 ### Auto-update
 
-RustDrive checks the GitHub releases of this repository on startup and every six hours. When a newer version exists, a banner offers **Update now**:
+RustDrive checks this repository's latest release on startup and every six hours. It does **not** use the GitHub API (which allows only 60 anonymous requests an hour and answers HTTP 403 once that is used up). It follows the `releases/latest` redirect to find the tag, then reads `SHA256SUMS.txt` published next to the installer. When a newer version exists, a banner offers **Update now**:
 
 1. the installer is downloaded over HTTPS from a GitHub host only,
-2. its **SHA-256** is verified against the digest GitHub publishes for the asset,
+2. its **SHA-256** is verified against `SHA256SUMS.txt` from the same release,
 3. the Inno Setup installer runs silently, closes the app, replaces it and starts it again.
 
 Only the version number is compared. Nothing about you or your files is sent. You can switch it off in **Settings**.
@@ -137,6 +143,7 @@ A portable `RustDrive-x.y.z-portable.exe` is attached to each release too. Every
 | **Fast** | Default. Parallel, large blocks, pipelined. |
 | **Standard** | One stream, 1 MB blocks, buffered. Gentle on old or slow drives. |
 | **Verify** | The data matters. Every file is read back from the drive and checked. |
+| **Pack** | Thousands of small files. Writes one `.zip` (stored, no compression) in a single sequential stream. You get an archive instead of loose files; Explorer opens it, and folders (including empty ones) and timestamps are kept. |
 
 ### Command line
 
@@ -174,8 +181,10 @@ sequenceDiagram
     participant App as RustDrive
     participant GH as GitHub Releases
     participant Inst as Inno Setup installer
-    App->>GH: GET releases/latest (version only)
-    GH-->>App: tag, notes, asset URL, sha256
+    App->>GH: GET github.com/.../releases/latest (redirect, no API)
+    GH-->>App: tag
+    App->>GH: GET SHA256SUMS.txt
+    GH-->>App: checksum of the installer
     App->>App: newer than installed?
     App->>GH: download RustDrive-Setup-x.y.z.exe (HTTPS, GitHub hosts only)
     App->>App: verify SHA-256
@@ -191,7 +200,8 @@ src/
   main.rs      UI shell, pages, state
   fx.rs        design tokens and drawn components (buttons, ring, charts)
   icons.rs     vector icon set, drawn with the painter
-  engine.rs    copy engine (lanes, direct I/O, verify)
+  engine.rs    copy engine (lanes, direct I/O, verify, pack runner)
+  pack.rs      streaming store-only ZIP writer (Zip64) with direct I/O
   aligned.rs   sector-aligned buffers for direct I/O
   eta.rs       honest time-remaining model
   bench.rs     benchmark and result classification
@@ -247,6 +257,18 @@ Real runs:
 
 Set `RUSTDRIVE_FAKE_VERSION=0.1.0` to make the app believe it is older and exercise the update banner.
 
+### Measured on an internal disk
+
+Same 47,598-file, 1.26 GB tree copied to a fresh folder on an NVMe-backed NTFS disk, tools alternated in the same time window (the PC was busy, so absolute numbers vary run to run):
+
+| Tool | Time |
+|---|---|
+| `robocopy /MT:32` | 9.3 to 12.9 s |
+| RustDrive Fast (8 tasks, native small-file copy) | 11 to 16 s |
+| RustDrive Pack (16 readers) | **3.7 to 5.3 s** |
+
+The archive was checked with Windows' own ZIP reader: 47,598 files and 10,470 folders, every size equal, and 300 random files identical by SHA-256. Pack mode has **not** been measured on a USB stick yet; the earlier stick figures below are for the regular modes.
+
 ### Measured on a real stick
 
 SanDisk USB 3.2 Gen1, exFAT, 5 Gbps port. Each number is a repeated run, alternating the order of variants so cache warm-up does not favour any of them.
@@ -268,6 +290,8 @@ Large files are capped by the stick's own write speed (about 86 MB/s), so no tec
 
 * **No software beats your hardware.** If the port, cable or stick is the limit, RustDrive shows you where, but it cannot raise it.
 * **Verify mode** uses a fast 64-bit checksum, not a cryptographic hash. It catches write errors and corruption, it is not a security measure.
+* **Pack mode** gives you an archive. Unpacking it onto a USB drive again creates the files one by one and is as slow as any other small-file copy, so use it to move data, then unpack on a fast internal disk.
+* **Antivirus** (including Windows Defender) scans files as they are created and opened. That per-file cost is why thousands of tiny files are slow on every tool, and why Pack mode avoids it.
 * **Windows only.** The benchmark relies on Windows file flags and the UI loads Segoe UI.
 * **Safely remove** the drive before unplugging it.
 

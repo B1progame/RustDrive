@@ -7,6 +7,7 @@ mod engine;
 mod eta;
 mod fx;
 mod icons;
+mod pack;
 mod stats;
 mod updater;
 
@@ -57,6 +58,7 @@ struct Cli {
     start: bool,
     bench: bool,
     no_skip: bool,
+    mode: Option<String>,
     size: Option<(f32, f32)>,
     scale: Option<f32>,
 }
@@ -72,6 +74,7 @@ fn parse_cli() -> Cli {
             "--start" => c.start = true,
             "--bench" => c.bench = true,
             "--no-skip" => c.no_skip = true,
+            "--mode" => c.mode = it.next(),
             "--size" => {
                 c.size = it.next().and_then(|v| {
                     let (w, h) = v.split_once('x')?;
@@ -111,6 +114,7 @@ struct App {
     last_sample_t: f64,
     last_sample_bytes: u64,
     finish_t: Option<f64>,
+    tip_shown: bool,
     eta_tr: EtaTracker,
     eta: Eta,
     frac_est: f32,
@@ -132,6 +136,8 @@ struct App {
 
     stats: Arc<Mutex<Stats>>,
     stats_drive: Option<String>,
+    extra_drive: Option<DriveInfo>,
+    cli_target_ok: bool,
 
     upd: updater::Shared,
     auto_update: bool,
@@ -218,11 +224,23 @@ impl App {
             ctx.set_pixels_per_point(sc);
         }
         let get = |k: &str| cc.storage.and_then(|s| s.get_string(k));
-        let drives = drives::list();
-        let mut sel = drives.iter().find(|d| d.removable).map(|d| d.mount.clone());
+        let mut drives = drives::list();
+        // An explicit --target is honoured exactly or not at all: it must never fall back to
+        // "the first USB drive", because --start would then write to a drive the caller never named.
+        let mut sel = if cli.target.is_some() { None } else { drives.iter().find(|d| d.removable).map(|d| d.mount.clone()) };
+        let mut extra_drive = None;
         if let Some(t) = &cli.target {
             if let Some(d) = drives.iter().find(|d| d.mount.to_string_lossy().eq_ignore_ascii_case(t)) {
                 sel = Some(d.mount.clone());
+            } else if std::path::Path::new(t).is_dir() {
+                // A plain scratch folder as the target (for tests); never a removable drive.
+                // Report the size of the volume the folder lives on.
+                let parent = drives.iter().filter(|d| std::path::Path::new(t).starts_with(&d.mount)).max_by_key(|d| d.mount.as_os_str().len());
+                let (total, free, fs) = parent.map(|d| (d.total, d.free, d.fs.clone())).unwrap_or((0, u64::MAX / 4, String::new()));
+                let d = DriveInfo { mount: PathBuf::from(t), label: "Folder".into(), fs, total, free, removable: false, system: false };
+                sel = Some(d.mount.clone());
+                drives.push(d.clone());
+                extra_drive = Some(d);
             }
         }
         let page = match cli.page.as_deref() {
@@ -233,6 +251,7 @@ impl App {
             Some("about") => Page::About,
             _ => Page::Transfer,
         };
+        let sel_ok = cli.target.is_some() && sel.is_some();
         Self {
             page,
             page_t0: -10.0,
@@ -241,14 +260,15 @@ impl App {
             last_refresh: 0.0,
             sel: sel.clone(),
             source_text: cli.source.clone().or_else(|| get("source")).unwrap_or_default(),
-            mode: match get("mode").as_deref() {
+            mode: match cli.mode.clone().or_else(|| get("mode")).as_deref() {
                 Some("standard") => Mode::Standard,
                 Some("verify") => Mode::Verify,
+                Some("pack") => Mode::Pack,
                 _ => Mode::Fast,
             },
             threads: get("threads").and_then(|s| s.parse().ok()).unwrap_or(8),
             block_mb: get("block").and_then(|s| s.parse().ok()).unwrap_or(16),
-            skip_unchanged: !cli.no_skip && get("skip").map(|s| s == "1").unwrap_or(true),
+            skip_unchanged: !cli.no_skip && get("skip2").map(|s| s == "1").unwrap_or(true),
             unbuffered: get("unbuffered").map(|s| s == "1").unwrap_or(true),
             show_opts: false,
             job: None,
@@ -260,6 +280,7 @@ impl App {
             last_sample_t: 0.0,
             last_sample_bytes: 0,
             finish_t: None,
+            tip_shown: false,
             eta_tr: EtaTracker::default(),
             eta: Eta::Unknown,
             frac_est: 0.0,
@@ -279,6 +300,8 @@ impl App {
             gauge: 0.0,
             stats: stats::spawn(),
             stats_drive: None,
+            cli_target_ok: sel_ok,
+            extra_drive,
             upd: updater::new_state(),
             auto_update: get("autoupdate").map(|s| s == "1").unwrap_or(true),
             next_update_check: 3.0,
@@ -329,7 +352,7 @@ impl App {
             return;
         }
         let shared = Shared::new();
-        let opts = Options::new(self.mode, self.threads, self.block_mb, self.skip_unchanged, self.unbuffered);
+        let opts = Options::new(self.mode, self.threads, self.block_mb, self.skip_unchanged, self.unbuffered, !d.removable);
         engine::start(src, d.mount.clone(), Some(d.free), opts, shared.clone());
         self.job = Some(shared);
         self.last_phase = Phase::Scanning;
@@ -340,6 +363,7 @@ impl App {
         self.last_sample_t = t;
         self.last_sample_bytes = 0;
         self.finish_t = None;
+        self.tip_shown = false;
         self.eta_tr.clear();
         self.eta = Eta::Unknown;
         self.frac_est = 0.0;
@@ -371,11 +395,19 @@ impl App {
         if t > 1.2 {
             if self.cli.start {
                 self.cli.start = false;
-                self.start_transfer(t);
+                if self.cli_target_ok {
+                    self.start_transfer(t);
+                } else {
+                    self.toast(t, "--start needs a --target that matches a drive or folder", AMBER);
+                }
             }
             if self.cli.bench {
                 self.cli.bench = false;
-                self.start_bench(t);
+                if self.cli_target_ok {
+                    self.start_bench(t);
+                } else {
+                    self.toast(t, "--bench needs a --target that matches a drive or folder", AMBER);
+                }
             }
         }
 
@@ -406,6 +438,9 @@ impl App {
                 }
             }
             self.drives = new;
+            if let Some(d) = &self.extra_drive {
+                self.drives.push(d.clone());
+            }
             if self.sel.as_ref().map(|m| !self.drives.iter().any(|d| &d.mount == m)).unwrap_or(true) {
                 self.sel = self.drives.iter().find(|d| d.removable).map(|d| d.mount.clone());
             }
@@ -451,6 +486,10 @@ impl App {
             if ph == Phase::Copying && !job.paused.load(Ordering::Relaxed) && t - self.last_eta_push >= 0.25 {
                 self.last_eta_push = t;
                 self.eta_tr.push(t, job.big_done.load(Ordering::Relaxed), job.small_done.load(Ordering::Relaxed));
+            }
+            if ph == Phase::Copying && !self.tip_shown && self.mode != Mode::Pack && job.small_total.load(Ordering::Relaxed) >= 3000 && self.sel_drive().map(|d| d.removable).unwrap_or(false) {
+                self.tip_shown = true;
+                self.toast(t, "Thousands of small files: Pack mode is usually much faster on USB", ACCENT);
             }
             if ph == Phase::Copying {
                 self.eta = self.eta_tr.estimate(
@@ -532,11 +571,17 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, s: &mut dyn eframe::Storage) {
-        s.set_string("source", self.source_text.clone());
-        s.set_string("mode", match self.mode { Mode::Fast => "fast", Mode::Standard => "standard", Mode::Verify => "verify" }.into());
+        if self.cli.source.is_none() {
+            s.set_string("source", self.source_text.clone());
+        }
+        if self.cli.mode.is_none() {
+            s.set_string("mode", match self.mode { Mode::Fast => "fast", Mode::Standard => "standard", Mode::Verify => "verify", Mode::Pack => "pack" }.into());
+        }
         s.set_string("threads", self.threads.to_string());
         s.set_string("block", self.block_mb.to_string());
-        s.set_string("skip", if self.skip_unchanged { "1" } else { "0" }.into());
+        if !self.cli.no_skip {
+            s.set_string("skip2", if self.skip_unchanged { "1" } else { "0" }.into());
+        }
         s.set_string("unbuffered", if self.unbuffered { "1" } else { "0" }.into());
         s.set_string("autoupdate", if self.auto_update { "1" } else { "0" }.into());
     }
@@ -1044,15 +1089,16 @@ impl App {
 
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
-            let idx = match self.mode { Mode::Fast => 0, Mode::Standard => 1, Mode::Verify => 2 };
-            if let Some(i) = segmented(ui, "mode", &[(Icon::Bolt, "Fast"), (Icon::Cube, "Standard"), (Icon::Shield, "Verify")], idx, !running) {
-                self.mode = [Mode::Fast, Mode::Standard, Mode::Verify][i];
+            let idx = match self.mode { Mode::Fast => 0, Mode::Standard => 1, Mode::Verify => 2, Mode::Pack => 3 };
+            if let Some(i) = segmented(ui, "mode", &[(Icon::Bolt, "Fast"), (Icon::Cube, "Standard"), (Icon::Shield, "Verify"), (Icon::Layers, "Pack")], idx, !running) {
+                self.mode = [Mode::Fast, Mode::Standard, Mode::Verify, Mode::Pack][i];
             }
             ui.horizontal(|ui| {
                 let d = match self.mode {
                     Mode::Fast => "Parallel transfer with large blocks. Recommended for most drives.",
                     Mode::Standard => "Single stream. Safe and balanced.",
-                    Mode::Verify => "Reads every file back and compares a checksum. Slower.",
+                    Mode::Verify => "Reads every file back from the drive and compares a checksum. Slower.",
+                    Mode::Pack => "One .zip, no compression, one sequential write. Far faster for thousands of small files.",
                 };
                 ui.label(text(d, 12.5, DIM));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1129,7 +1175,7 @@ impl App {
                     let title = match phase {
                         Phase::Idle => "Ready to transfer",
                         Phase::Scanning => "Scanning source",
-                        Phase::Copying => if paused { "Paused" } else { "Copying files" },
+                        Phase::Copying => if paused { "Paused" } else if self.mode == Mode::Pack { "Packing files" } else { "Copying files" },
                         Phase::Finished => "Transfer complete",
                         Phase::Cancelled => "Transfer cancelled",
                         Phase::Failed => "Transfer failed",
@@ -1731,7 +1777,8 @@ impl App {
                     for s in [
                         "Two lanes: 2 workers for big files, the rest for small files, so a flash drive is never flooded",
                         "Direct (unbuffered) I/O for large files, with a reader/writer pipeline so reading and writing overlap",
-                        "Small files run in parallel, grouped by folder, without extra metadata writes",
+                        "Small files: Windows' own copy on internal disks, a lean parallel path on USB drives",
+                        "Pack mode writes one archive as a single sequential stream, the fastest way to move thousands of small files",
                         "Unchanged files are skipped and timestamps are preserved",
                         "Verify mode reads every file back from the drive itself, bypassing the Windows cache",
                         "The benchmark uses unbuffered, write-through I/O so the Windows cache can't inflate results",

@@ -90,38 +90,56 @@ pub fn check(state: Shared) {
     });
 }
 
-fn fetch_latest() -> Result<Option<Release>, String> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let mut resp = ureq::get(&url)
-        .header("User-Agent", UA)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| format!("Update check failed: {e}"))?;
-    let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
-    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-    let tag = v["tag_name"].as_str().unwrap_or("").to_string();
-    if tag.is_empty() {
-        return Ok(None);
+fn friendly(e: ureq::Error) -> String {
+    let text = e.to_string();
+    if text.contains("403") || text.contains("429") {
+        "GitHub is limiting requests right now. RustDrive will try again later.".to_string()
+    } else {
+        format!("Update check failed: {text}")
     }
-    let asset = v["assets"].as_array().and_then(|a| {
-        a.iter().find(|x| {
-            let n = x["name"].as_str().unwrap_or("");
-            n.starts_with("RustDrive-Setup") && n.ends_with(".exe")
-        })
+}
+
+/// Finds the latest release WITHOUT the GitHub API (which allows only 60 anonymous requests an
+/// hour per IP address and returned HTTP 403 once that was used up). Instead:
+///   1. `github.com/<repo>/releases/latest` redirects to `.../releases/tag/<tag>`,
+///   2. the installer lives at `.../releases/download/<tag>/RustDrive-Setup-<version>.exe`,
+///   3. its SHA-256 comes from `SHA256SUMS.txt` published next to it.
+fn fetch_latest() -> Result<Option<Release>, String> {
+    let cfg = ureq::Agent::config_builder().max_redirects(0).max_redirects_will_error(false).http_status_as_error(false).build();
+    let agent = ureq::Agent::new_with_config(cfg);
+    let resp = agent.get(&format!("https://github.com/{REPO}/releases/latest")).header("User-Agent", UA).call().map_err(friendly)?;
+    let status = resp.status().as_u16();
+    if status == 403 || status == 429 {
+        return Err("GitHub is limiting requests right now. RustDrive will try again later.".into());
+    }
+    let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string) else {
+        return Ok(None);
+    };
+    let Some(tag) = loc.split("/releases/tag/").nth(1).map(|t| t.trim().to_string()) else {
+        return Ok(None); // no release published yet
+    };
+    // The tag ends up in a URL, so accept only plain version-like characters.
+    if tag.is_empty() || !tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+        return Err("Unexpected release tag; refusing it".into());
+    }
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    let setup = format!("RustDrive-Setup-{version}.exe");
+    let base = format!("https://github.com/{REPO}/releases/download/{tag}");
+
+    let mut sums_resp = ureq::get(&format!("{base}/SHA256SUMS.txt")).header("User-Agent", UA).call().map_err(friendly)?;
+    let sums = sums_resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    let sha = sums.lines().find_map(|l| {
+        let (hash, name) = l.trim().split_once(char::is_whitespace)?;
+        (name.trim().trim_start_matches('*') == setup && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())).then(|| hash.to_lowercase())
     });
-    let Some(asset) = asset else { return Ok(None) };
-    let url = asset["browser_download_url"].as_str().unwrap_or("").to_string();
+    let Some(sha) = sha else {
+        return Err("The release has no verified installer yet".into());
+    };
+    let url = format!("{base}/{setup}");
     if !trusted_host(&url) {
         return Err("Update asset is not hosted on GitHub; refusing it".into());
     }
-    Ok(Some(Release {
-        version: tag.trim_start_matches(['v', 'V']).to_string(),
-        notes: v["body"].as_str().unwrap_or("").to_string(),
-        page: v["html_url"].as_str().unwrap_or("").to_string(),
-        url,
-        size: asset["size"].as_u64().unwrap_or(0),
-        sha256: asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(|s| s.to_lowercase()),
-    }))
+    Ok(Some(Release { version, notes: String::new(), page: format!("https://github.com/{REPO}/releases/tag/{tag}"), url, size: 0, sha256: Some(sha) }))
 }
 
 /// Download the installer, verify it, launch it silently and quit the app.
@@ -207,7 +225,7 @@ mod tests {
         assert!(rel.sha256.is_some(), "GitHub should publish a digest");
         let state = new_state();
         let path = download(&state, &rel).expect("download + checksum");
-        assert!(std::fs::metadata(&path).unwrap().len() == rel.size);
+        assert!(std::fs::metadata(&path).unwrap().len() > 1_000_000);
         let _ = std::fs::remove_file(path);
     }
 }
