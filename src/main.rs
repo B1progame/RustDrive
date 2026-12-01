@@ -59,6 +59,7 @@ struct Cli {
     bench: bool,
     no_skip: bool,
     mode: Option<String>,
+    into: Option<String>,
     size: Option<(f32, f32)>,
     scale: Option<f32>,
 }
@@ -75,6 +76,7 @@ fn parse_cli() -> Cli {
             "--bench" => c.bench = true,
             "--no-skip" => c.no_skip = true,
             "--mode" => c.mode = it.next(),
+            "--into" => c.into = it.next(),
             "--size" => {
                 c.size = it.next().and_then(|v| {
                     let (w, h) = v.split_once('x')?;
@@ -98,6 +100,8 @@ struct App {
     sel: Option<PathBuf>,
 
     source_text: String,
+    /// Optional folder on the target drive, relative to its root (empty = the drive root).
+    dest_dir: String,
     mode: Mode,
     threads: usize,
     block_mb: usize,
@@ -260,6 +264,7 @@ impl App {
             last_refresh: 0.0,
             sel: sel.clone(),
             source_text: cli.source.clone().or_else(|| get("source")).unwrap_or_default(),
+            dest_dir: cli.into.clone().unwrap_or_else(|| if cli.target.is_some() { String::new() } else { get("destdir").unwrap_or_default() }),
             mode: match cli.mode.clone().or_else(|| get("mode")).as_deref() {
                 Some("standard") => Mode::Standard,
                 Some("verify") => Mode::Verify,
@@ -323,6 +328,61 @@ impl App {
         self.bench_drive.as_ref().and_then(|m| self.drives.iter().find(|d| &d.mount == m)).map(|d| d.removable).unwrap_or(true)
     }
 
+    /// The folder everything is saved into: the drive root plus the optional sub-folder.
+    /// Only plain folder names are used, so `..` or another drive letter can never escape the drive.
+    fn dest_root(&self, d: &DriveInfo) -> PathBuf {
+        let mut p = d.mount.clone();
+        for c in std::path::Path::new(self.dest_dir.trim()).components() {
+            if let std::path::Component::Normal(x) = c {
+                p.push(x);
+            }
+        }
+        p
+    }
+
+    /// A folder was picked or typed as a full path: select its drive and keep the part below it.
+    fn set_dest_from_path(&mut self, p: PathBuf, t: f64) {
+        let best = self.drives.iter().filter(|d| p.starts_with(&d.mount)).max_by_key(|d| d.mount.as_os_str().len()).cloned();
+        match best {
+            Some(d) => {
+                let rel: Vec<String> = p.strip_prefix(&d.mount).unwrap_or(&p).components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                self.dest_dir = rel.join("\\");
+                self.sel = Some(d.mount.clone());
+                self.bench_drive = Some(d.mount);
+            }
+            None => self.toast(t, "Choose a folder on one of the listed drives", AMBER),
+        }
+    }
+
+    /// Where this transfer will put its result, and a short note. Mirrors the engine's naming.
+    fn planned_destination(&self) -> Option<(String, Option<String>)> {
+        let d = self.sel_drive()?;
+        let text_src = self.source_text.trim().trim_matches('"');
+        if text_src.is_empty() {
+            return None;
+        }
+        let src = PathBuf::from(text_src);
+        if !src.exists() {
+            return None;
+        }
+        let name = src.file_name()?.to_string_lossy().into_owned();
+        let mount = self.dest_root(d);
+        if self.mode == Mode::Pack {
+            let base = if src.is_dir() { name } else { src.file_stem()?.to_string_lossy().into_owned() };
+            let mut p = mount.join(format!("{base}.zip"));
+            let mut n = 2;
+            while p.exists() {
+                p = mount.join(format!("{base} ({n}).zip"));
+                n += 1;
+            }
+            return Some((p.display().to_string(), Some("One .zip file. Open it in Explorer, or right-click and choose Extract all.".into())));
+        }
+        let dest = mount.join(&name);
+        let shown = if src.is_dir() { format!("{}\\", dest.display()) } else { dest.display().to_string() };
+        let note = if dest.exists() { Some("Already there: identical files are skipped, different ones are replaced.".to_string()) } else { None };
+        Some((shown, note))
+    }
+
     fn running(&self) -> bool {
         matches!(self.job.as_ref().map(|j| j.phase()), Some(Phase::Scanning | Phase::Copying))
     }
@@ -353,7 +413,12 @@ impl App {
         }
         let shared = Shared::new();
         let opts = Options::new(self.mode, self.threads, self.block_mb, self.skip_unchanged, self.unbuffered, !d.removable);
-        engine::start(src, d.mount.clone(), Some(d.free), opts, shared.clone());
+        let root = self.dest_root(&d);
+        if root.starts_with(&src) {
+            self.toast(t, "The target folder is inside the source folder", AMBER);
+            return;
+        }
+        engine::start(src, root.clone(), Some(d.free), opts, shared.clone());
         self.job = Some(shared);
         self.last_phase = Phase::Scanning;
         self.active_secs = 0.0;
@@ -368,7 +433,7 @@ impl App {
         self.eta = Eta::Unknown;
         self.frac_est = 0.0;
         self.last_eta_push = t;
-        self.dest_shown = Some(d.mount);
+        self.dest_shown = Some(root);
     }
 
     fn start_bench(&mut self, t: f64) {
@@ -573,6 +638,9 @@ impl eframe::App for App {
     fn save(&mut self, s: &mut dyn eframe::Storage) {
         if self.cli.source.is_none() {
             s.set_string("source", self.source_text.clone());
+        }
+        if self.cli.target.is_none() {
+            s.set_string("destdir", self.dest_dir.clone());
         }
         if self.cli.mode.is_none() {
             s.set_string("mode", match self.mode { Mode::Fast => "fast", Mode::Standard => "standard", Mode::Verify => "verify", Mode::Pack => "pack" }.into());
@@ -1083,6 +1151,37 @@ impl App {
                     });
                     let info = self.sel_drive().map(|d| format!("{} free of {}  -  {}", human_bytes(d.free), human_bytes(d.total), d.fs));
                     ui.label(text(info.unwrap_or_else(|| "Plug in a USB drive to begin".into()), 12.0, DIM));
+                    ui.add_space(2.0);
+                    caption(ui, "Save into folder");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let resp = ui.add_enabled(!running, egui::TextEdit::singleline(&mut self.dest_dir).hint_text("Drive root, or type a folder").desired_width((half - 100.0).max(60.0)).margin(egui::Margin::symmetric(10, 7)));
+                        if resp.lost_focus() && std::path::Path::new(self.dest_dir.trim()).is_absolute() {
+                            let typed = PathBuf::from(self.dest_dir.trim());
+                            self.set_dest_from_path(typed, t);
+                        }
+                        if button(ui, Some(Icon::Folder), "Browse", vec2(92.0, 32.0), false, !running).clicked {
+                            let start = self.sel_drive().map(|d| self.dest_root(d));
+                            let mut dlg = rfd::FileDialog::new();
+                            if let Some(s) = start.filter(|s| s.is_dir()) {
+                                dlg = dlg.set_directory(s);
+                            }
+                            if let Some(p) = dlg.pick_folder() {
+                                self.set_dest_from_path(p, t);
+                            }
+                        }
+                    });
+                    match self.planned_destination() {
+                        Some((path, note)) => {
+                            ui.add(egui::Label::new(bold(format!("Saves to  {path}"), 12.5, TEXT)).wrap());
+                            if let Some(n) = note {
+                                ui.add(egui::Label::new(text(n, 11.5, DIM)).wrap());
+                            }
+                        }
+                        None => {
+                            ui.add(egui::Label::new(text("Choose a source to see exactly where it will be saved.", 11.5, MUTED)).wrap());
+                        }
+                    }
                 });
             });
         });
@@ -1090,7 +1189,7 @@ impl App {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
             let idx = match self.mode { Mode::Fast => 0, Mode::Standard => 1, Mode::Verify => 2, Mode::Pack => 3 };
-            if let Some(i) = segmented(ui, "mode", &[(Icon::Bolt, "Fast"), (Icon::Cube, "Standard"), (Icon::Shield, "Verify"), (Icon::Layers, "Pack")], idx, !running) {
+            if let Some(i) = segmented(ui, "mode", &[(Icon::Bolt, "Fast"), (Icon::Cube, "Standard"), (Icon::Shield, "Verify"), (Icon::Layers, "Pack (.zip)")], idx, !running) {
                 self.mode = [Mode::Fast, Mode::Standard, Mode::Verify, Mode::Pack][i];
             }
             ui.horizontal(|ui| {
@@ -1098,7 +1197,7 @@ impl App {
                     Mode::Fast => "Parallel transfer with large blocks. Recommended for most drives.",
                     Mode::Standard => "Single stream. Safe and balanced.",
                     Mode::Verify => "Reads every file back from the drive and compares a checksum. Slower.",
-                    Mode::Pack => "One .zip, no compression, one sequential write. Far faster for thousands of small files.",
+                    Mode::Pack => "One .zip file, no compression. Much faster for thousands of small files.",
                 };
                 ui.label(text(d, 12.5, DIM));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1192,6 +1291,11 @@ impl App {
                         }
                     } else if phase == Phase::Finished { format!("  -  {}", fmt_dur(self.active_secs)) } else { String::new() };
                     ui.label(text(format!("{} of {}  -  {} of {} files{}", human_bytes(bd), human_bytes(tb), fd, tf, eta), 12.5, DIM));
+                    if let Some(path) = job.as_ref().and_then(|j| j.result.lock().unwrap().clone()) {
+                        if matches!(phase, Phase::Copying | Phase::Finished) {
+                            ui.add(egui::Label::new(text(format!("{} {}", if phase == Phase::Finished { "Saved to" } else { "Saving to" }, path.display()), 12.5, if phase == Phase::Finished { TEXT } else { DIM })).wrap());
+                        }
+                    }
                     progress_bar(ui, ui.available_width(), 7.0, frac, active && !paused, t);
                     let sw = (ui.available_width() - 40.0) / 3.0;
                     let avg = if self.active_secs > 0.3 { bd as f64 / 1e6 / self.active_secs } else { 0.0 };
@@ -1226,8 +1330,12 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.dest_shown.is_some() && button(ui, Some(Icon::External), "Open destination", vec2(170.0, 40.0), false, true).clicked {
-                        if let Some(d) = &self.dest_shown {
-                            let _ = std::process::Command::new("explorer").arg(d).spawn();
+                        let result = job.as_ref().and_then(|j| j.result.lock().unwrap().clone()).or_else(|| self.dest_shown.clone());
+                        if let Some(p) = result {
+                            // A file or archive is selected inside its folder; a folder is opened.
+                            let mut cmd = std::process::Command::new("explorer");
+                            if p.is_file() { cmd.arg(format!("/select,{}", p.display())); } else { cmd.arg(&p); }
+                            let _ = cmd.spawn();
                         }
                     }
                 });

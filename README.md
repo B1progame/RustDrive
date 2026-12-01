@@ -135,15 +135,16 @@ A portable `RustDrive-x.y.z-portable.exe` is attached to each release too. Every
 ## Usage
 
 1. Choose a **source** folder or file, or drop one on the window.
-2. Choose the **target** drive. USB drives are selected automatically when plugged in.
-3. Pick **Fast**, **Standard** or **Verify** and press **Start transfer**.
+2. Choose the **target** drive (USB drives are selected automatically when plugged in). To save into a specific folder instead of the drive root, type it under **Save into folder** or press **Browse**; the folder is created if it does not exist, and picking a folder on another drive switches the target drive for you.
+3. Pick **Fast**, **Standard**, **Verify** or **Pack (.zip)**.
+4. Check the **Saves to** line under the target: it shows the exact folder or file that will be created on the drive. Press **Start transfer**. When it finishes it says **Saved to ...**, and **Open destination** opens that result in Explorer.
 
 | Mode | Use it when |
 |---|---|
 | **Fast** | Default. Parallel, large blocks, pipelined. |
 | **Standard** | One stream, 1 MB blocks, buffered. Gentle on old or slow drives. |
 | **Verify** | The data matters. Every file is read back from the drive and checked. |
-| **Pack** | Thousands of small files. Writes one `.zip` (stored, no compression) in a single sequential stream. You get an archive instead of loose files; Explorer opens it, and folders (including empty ones) and timestamps are kept. |
+| **Pack (.zip)** | Thousands of small files. Writes one `.zip` (stored, no compression) in a single sequential stream. You get an archive instead of loose files; Explorer opens it, and folders (including empty ones) and timestamps are kept. |
 
 ### Command line
 
@@ -155,6 +156,8 @@ RustDrive.exe [--source <path>] [--target <drive>] [--page <name>] [--start] [--
 |---|---|
 | `--source <path>` | Preselect the source file or folder |
 | `--target <drive>` | Preselect the target drive, for example `E:\` |
+| `--into <folder>` | Save into this folder (relative to the target drive) |
+| `--mode <name>` | `fast`, `standard`, `verify` or `pack` |
 | `--page <name>` | Open `transfer`, `benchmark`, `stats`, `devices`, `settings` or `about` |
 | `--start` | Start the transfer as soon as the window is up |
 | `--bench` | Start a benchmark on the selected drive |

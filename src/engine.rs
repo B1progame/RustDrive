@@ -111,6 +111,8 @@ pub struct Shared {
     pub big_done: AtomicU64,
     pub small_total: AtomicU64,
     pub small_done: AtomicU64,
+    /// The folder, file or archive this transfer produces on the target drive.
+    pub result: Mutex<Option<PathBuf>>,
 }
 
 impl Shared {
@@ -136,6 +138,7 @@ impl Shared {
             big_done: AtomicU64::new(0),
             small_total: AtomicU64::new(0),
             small_done: AtomicU64::new(0),
+            result: Mutex::new(None),
         })
     }
 
@@ -193,6 +196,7 @@ fn run(src: PathBuf, dest_root: PathBuf, free: Option<u64>, opts: Options, sh: A
 
     if src.is_file() {
         let name = src.file_name().unwrap_or_default();
+        *sh.result.lock().unwrap() = Some(dest_root.join(name));
         let md = fs::metadata(&src).ok();
         jobs.push(Job {
             dst: dest_root.join(name),
@@ -202,6 +206,7 @@ fn run(src: PathBuf, dest_root: PathBuf, free: Option<u64>, opts: Options, sh: A
         });
     } else {
         let base = dest_root.join(src.file_name().unwrap_or_default());
+        *sh.result.lock().unwrap() = Some(base.clone());
         dirs.push(base.clone());
         for entry in walkdir::WalkDir::new(&src).follow_links(false) {
             if sh.cancel.load(Ordering::Relaxed) {
@@ -246,6 +251,13 @@ fn run(src: PathBuf, dest_root: PathBuf, free: Option<u64>, opts: Options, sh: A
     let many_small = jobs.iter().filter(|j| j.size < BIG_MIN).count();
     if many_small >= 3000 && opts.mode != Mode::Pack {
         sh.log(LogKind::Info, format!("Tip: {many_small} small files. Pack mode writes one archive and is usually much faster on USB drives."));
+    }
+
+    // The chosen target folder may not exist yet (including its parents).
+    if let Err(e) = fs::create_dir_all(&dest_root) {
+        sh.log(LogKind::Error, format!("Cannot create the target folder {}: {e}", dest_root.display()));
+        sh.set_phase(Phase::Failed);
+        return;
     }
 
     if let Some(free) = free {
@@ -700,6 +712,7 @@ fn run_pack(jobs: Vec<Job>, dirs: Vec<PathBuf>, dest_root: &Path, src: &Path, to
         final_path = dest_root.join(format!("{base} ({n}).zip"));
         n += 1;
     }
+    *sh.result.lock().unwrap() = Some(final_path.clone());
     let part = final_path.with_extension("zip.part");
     sh.log(LogKind::Info, format!("Packing {} files into one archive (stored, no compression): {}", jobs.len(), final_path.file_name().unwrap_or_default().to_string_lossy()));
 
@@ -978,6 +991,32 @@ mod tests {
             fs::write(dst.join("small.bin"), pseudo(90_000, 3)).unwrap();
             fs::write(dst.join("big.bin"), pseudo(9 * 1024 * 1024, 4)).unwrap();
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn creates_missing_target_folders() {
+        let base = std::env::temp_dir().join("rustdrive-test-target-folder");
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("proj");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/a.txt"), b"alpha").unwrap();
+        fs::write(base.join("single.txt"), b"one file").unwrap();
+        let mk = |mode| Options { mode, threads: 2, block_mb: 4, skip_unchanged: true, unbuffered: true, fast_small: false, lanes: true, presize_small: false, inplace: true };
+        // folder source, nested target that does not exist
+        let t1 = base.join("out/games/2026");
+        run(src.clone(), t1.clone(), None, mk(Mode::Fast), Shared::new());
+        assert_eq!(fs::read(t1.join("proj/sub/a.txt")).unwrap(), b"alpha");
+        // single file source
+        let t2 = base.join("out/files/deep");
+        run(base.join("single.txt"), t2.clone(), None, mk(Mode::Fast), Shared::new());
+        assert_eq!(fs::read(t2.join("single.txt")).unwrap(), b"one file");
+        // pack into a nested target that does not exist
+        let t3 = base.join("out/archives/x");
+        let sh = Shared::new();
+        run(src.clone(), t3.clone(), None, mk(Mode::Pack), sh.clone());
+        assert!(t3.join("proj.zip").exists(), "{:?}", sh.log.lock().unwrap().iter().map(|l| l.text.clone()).collect::<Vec<_>>());
+        assert_eq!(sh.result.lock().unwrap().clone(), Some(t3.join("proj.zip")));
         let _ = fs::remove_dir_all(&base);
     }
 
