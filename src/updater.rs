@@ -190,4 +190,16 @@ mod tests {
         assert!(!trusted_host("https://github.com.evil.com/x"));
         assert!(!trusted_host("https://evilgithub.com/x"));
     }
+
+    /// Network test against the real latest release: `cargo test -- --ignored live`.
+    #[test]
+    #[ignore]
+    fn live_download_and_verify() {
+        let rel = fetch_latest().expect("api").expect("a release with a setup asset");
+        assert!(rel.sha256.is_some(), "GitHub should publish a digest");
+        let state = new_state();
+        let path = download(&state, &rel).expect("download + checksum");
+        assert!(std::fs::metadata(&path).unwrap().len() == rel.size);
+        let _ = std::fs::remove_file(path);
+    }
 }
