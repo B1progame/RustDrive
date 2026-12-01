@@ -114,11 +114,14 @@ Processor load, memory use, and read and write throughput for any drive, sampled
 
 ### Auto-update
 
-RustDrive checks this repository's latest release on startup and every six hours. It does **not** use the GitHub API (which allows only 60 anonymous requests an hour and answers HTTP 403 once that is used up). It follows the `releases/latest` redirect to find the tag, then reads `SHA256SUMS.txt` published next to the installer. When a newer version exists, a banner offers **Update now**:
+RustDrive checks this repository's latest release on startup and every six hours. It does **not** use the GitHub API (which allows only 60 anonymous requests an hour and answers HTTP 403 once that is used up). It follows the `releases/latest` redirect to find the tag, then reads `SHA256SUMS.txt` published next to the installer. When a newer version exists, it is **downloaded and verified in the background** while you keep working, and a banner offers **Restart & update** when you are ready (it waits while a transfer or benchmark is running). If you turn background downloads off in **Settings**, the banner offers **Update now** instead. Either way:
 
 1. the installer is downloaded over HTTPS from a GitHub host only,
 2. its **SHA-256** is verified against `SHA256SUMS.txt` from the same release,
-3. the Inno Setup installer runs silently, closes the app, replaces it and starts it again.
+3. the file is checked once more right before it runs, because it sits in a temporary folder,
+4. the Inno Setup installer runs silently, closes the app, replaces it and starts it again.
+
+All network requests have timeouts, and a failed check is retried after 15 minutes instead of waiting six hours.
 
 Only the version number is compared. Nothing about you or your files is sent. You can switch it off in **Settings**.
 

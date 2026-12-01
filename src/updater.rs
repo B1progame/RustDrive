@@ -9,9 +9,10 @@
 
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 pub const REPO: &str = "B1progame/RustDrive";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -34,6 +35,8 @@ pub enum UpdateState {
     UpToDate,
     Available(Release),
     Downloading(Release, f32),
+    /// Downloaded and verified; waiting for the user to restart into it.
+    Ready(Release, PathBuf),
     Failed(String),
 }
 
@@ -71,21 +74,40 @@ fn trusted_host(url: &str) -> bool {
     host == "github.com" || host.ends_with(".github.com") || host.ends_with(".githubusercontent.com")
 }
 
-pub fn check(state: Shared) {
+/// An HTTP agent with timeouts. Without them a stalled connection would leave the app on
+/// "Checking..." or "Downloading..." forever and block every later check.
+fn agent(follow_redirects: bool) -> ureq::Agent {
+    let b = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(15))).timeout_recv_response(Some(Duration::from_secs(30)));
+    let cfg = if follow_redirects { b.build() } else { b.max_redirects(0).max_redirects_will_error(false).http_status_as_error(false).build() };
+    ureq::Agent::new_with_config(cfg)
+}
+
+/// Look for a newer release. With `prefetch`, a newer release is downloaded and verified right away
+/// in the background, ending in `Ready` so the user only has to choose when to restart.
+pub fn check(state: Shared, prefetch: bool) {
     {
         let mut s = state.lock().unwrap();
-        if matches!(*s, UpdateState::Checking | UpdateState::Downloading(..)) {
+        if matches!(*s, UpdateState::Checking | UpdateState::Downloading(..) | UpdateState::Ready(..)) {
             return;
         }
         *s = UpdateState::Checking;
     }
     thread::spawn(move || {
-        let r = fetch_latest();
-        let mut s = state.lock().unwrap();
-        *s = match r {
-            Ok(Some(rel)) if is_newer(&rel.version, &current_version()) => UpdateState::Available(rel),
-            Ok(_) => UpdateState::UpToDate,
-            Err(e) => UpdateState::Failed(e),
+        match fetch_latest() {
+            Ok(Some(rel)) if is_newer(&rel.version, &current_version()) => {
+                if prefetch {
+                    *state.lock().unwrap() = UpdateState::Downloading(rel.clone(), 0.0);
+                    let r = download(&state, &rel);
+                    *state.lock().unwrap() = match r {
+                        Ok(path) => UpdateState::Ready(rel, path),
+                        Err(e) => UpdateState::Failed(e),
+                    };
+                } else {
+                    *state.lock().unwrap() = UpdateState::Available(rel);
+                }
+            }
+            Ok(_) => *state.lock().unwrap() = UpdateState::UpToDate,
+            Err(e) => *state.lock().unwrap() = UpdateState::Failed(e),
         };
     });
 }
@@ -105,9 +127,7 @@ fn friendly(e: ureq::Error) -> String {
 ///   2. the installer lives at `.../releases/download/<tag>/RustDrive-Setup-<version>.exe`,
 ///   3. its SHA-256 comes from `SHA256SUMS.txt` published next to it.
 fn fetch_latest() -> Result<Option<Release>, String> {
-    let cfg = ureq::Agent::config_builder().max_redirects(0).max_redirects_will_error(false).http_status_as_error(false).build();
-    let agent = ureq::Agent::new_with_config(cfg);
-    let resp = agent.get(&format!("https://github.com/{REPO}/releases/latest")).header("User-Agent", UA).call().map_err(friendly)?;
+    let resp = agent(false).get(&format!("https://github.com/{REPO}/releases/latest")).header("User-Agent", UA).call().map_err(friendly)?;
     let status = resp.status().as_u16();
     if status == 403 || status == 429 {
         return Err("GitHub is limiting requests right now. RustDrive will try again later.".into());
@@ -126,7 +146,7 @@ fn fetch_latest() -> Result<Option<Release>, String> {
     let setup = format!("RustDrive-Setup-{version}.exe");
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
 
-    let mut sums_resp = ureq::get(&format!("{base}/SHA256SUMS.txt")).header("User-Agent", UA).call().map_err(friendly)?;
+    let mut sums_resp = agent(true).get(&format!("{base}/SHA256SUMS.txt")).header("User-Agent", UA).call().map_err(friendly)?;
     let sums = sums_resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
     let sha = sums.lines().find_map(|l| {
         let (hash, name) = l.trim().split_once(char::is_whitespace)?;
@@ -142,7 +162,7 @@ fn fetch_latest() -> Result<Option<Release>, String> {
     Ok(Some(Release { version, notes: String::new(), page: format!("https://github.com/{REPO}/releases/tag/{tag}"), url, size: 0, sha256: Some(sha) }))
 }
 
-/// Download the installer, verify it, launch it silently and quit the app.
+/// Download the installer, verify it, launch it silently and quit the app (manual path).
 pub fn install(state: Shared, rel: Release) {
     {
         let mut s = state.lock().unwrap();
@@ -152,15 +172,46 @@ pub fn install(state: Shared, rel: Release) {
         *s = UpdateState::Downloading(rel.clone(), 0.0);
     }
     thread::spawn(move || match download(&state, &rel) {
-        Ok(path) => {
-            let spawned = std::process::Command::new(&path).args(["/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS"]).spawn();
-            match spawned {
-                Ok(_) => std::process::exit(0),
-                Err(e) => *state.lock().unwrap() = UpdateState::Failed(format!("Could not start the installer: {e}")),
-            }
-        }
+        Ok(path) => apply_now(&state, &rel, &path),
         Err(e) => *state.lock().unwrap() = UpdateState::Failed(e),
     });
+}
+
+/// Run an update that is already downloaded: verify it once more, start the installer, quit.
+pub fn apply(state: Shared, rel: Release, path: PathBuf) {
+    thread::spawn(move || apply_now(&state, &rel, &path));
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn apply_now(state: &Shared, rel: &Release, path: &Path) {
+    // The file sat in a user-writable temp folder, so check it again right before running it.
+    if let Some(expect) = &rel.sha256 {
+        match sha256_file(path) {
+            Ok(got) if &got == expect => {}
+            _ => {
+                let _ = std::fs::remove_file(path);
+                *state.lock().unwrap() = UpdateState::Failed("The downloaded update changed on disk and was discarded. Check again.".into());
+                return;
+            }
+        }
+    }
+    match std::process::Command::new(path).args(["/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS"]).spawn() {
+        Ok(_) => std::process::exit(0),
+        Err(e) => *state.lock().unwrap() = UpdateState::Failed(format!("Could not start the installer: {e}")),
+    }
 }
 
 fn download(state: &Shared, rel: &Release) -> Result<PathBuf, String> {
@@ -170,7 +221,7 @@ fn download(state: &Shared, rel: &Release) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join("RustDriveUpdate");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("RustDrive-Setup-{}.exe", rel.version));
-    let resp = ureq::get(&rel.url).header("User-Agent", UA).call().map_err(|e| format!("Download failed: {e}"))?;
+    let resp = agent(true).get(&rel.url).header("User-Agent", UA).call().map_err(|e| format!("Download failed: {e}"))?;
     let total = resp.body().content_length().unwrap_or(rel.size).max(1);
     let mut reader = resp.into_body().into_reader();
     let mut out = std::fs::File::create(&path).map_err(|e| e.to_string())?;
@@ -201,6 +252,14 @@ fn download(state: &Shared, rel: &Release) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_hash_matches_known_value() {
+        let p = std::env::temp_dir().join("rustdrive-hash-test.bin");
+        std::fs::write(&p, b"abc").unwrap();
+        assert_eq!(sha256_file(&p).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let _ = std::fs::remove_file(p);
+    }
+
     #[test]
     fn versions() {
         assert!(is_newer("0.3.0", "0.2.9"));

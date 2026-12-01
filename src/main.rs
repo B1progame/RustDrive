@@ -18,11 +18,11 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, Ui,
 };
 use engine::{human_bytes, LogKind, Mode, Options, Phase, Shared};
-use eta::{Eta, EtaTracker};
+use eta::Eta;
 use fx::*;
 use icons::Icon;
 use stats::Stats;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use updater::UpdateState;
@@ -96,7 +96,8 @@ struct App {
     logo: egui::TextureHandle,
 
     drives: Vec<DriveInfo>,
-    last_refresh: f64,
+    watcher: drives::Watcher,
+    drive_gen: u64,
     sel: Option<PathBuf>,
 
     source_text: String,
@@ -115,14 +116,15 @@ struct App {
     speed: f32,
     peak: f32,
     hist: Vec<f32>,
-    last_sample_t: f64,
-    last_sample_bytes: u64,
     finish_t: Option<f64>,
     tip_shown: bool,
-    eta_tr: EtaTracker,
     eta: Eta,
     frac_est: f32,
-    last_eta_push: f64,
+    /// Cached "Saves to" preview. Filesystem checks happen only when idle and an input changed.
+    planned: Option<(String, Option<String>)>,
+    planned_key: String,
+    planned_shared: Arc<Mutex<Option<(String, Option<(String, Option<String>)>)>>>,
+    planned_busy: Arc<std::sync::atomic::AtomicBool>,
     log_tab: usize,
     dest_shown: Option<PathBuf>,
     session_bytes: u64,
@@ -145,6 +147,8 @@ struct App {
 
     upd: updater::Shared,
     auto_update: bool,
+    auto_download: bool,
+    fail_seen: bool,
     next_update_check: f64,
 
     cli: Cli,
@@ -261,7 +265,8 @@ impl App {
             page_t0: -10.0,
             logo,
             drives,
-            last_refresh: 0.0,
+            watcher: drives::spawn_watcher(),
+            drive_gen: 0,
             sel: sel.clone(),
             source_text: cli.source.clone().or_else(|| get("source")).unwrap_or_default(),
             dest_dir: cli.into.clone().unwrap_or_else(|| if cli.target.is_some() { String::new() } else { get("destdir").unwrap_or_default() }),
@@ -282,14 +287,14 @@ impl App {
             speed: 0.0,
             peak: 0.0,
             hist: vec![],
-            last_sample_t: 0.0,
-            last_sample_bytes: 0,
             finish_t: None,
             tip_shown: false,
-            eta_tr: EtaTracker::default(),
             eta: Eta::Unknown,
             frac_est: 0.0,
-            last_eta_push: 0.0,
+            planned: None,
+            planned_key: String::new(),
+            planned_shared: Arc::new(Mutex::new(None)),
+            planned_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_tab: 0,
             dest_shown: None,
             session_bytes: 0,
@@ -309,6 +314,8 @@ impl App {
             extra_drive,
             upd: updater::new_state(),
             auto_update: get("autoupdate").map(|s| s == "1").unwrap_or(true),
+            auto_download: get("autodl").map(|s| s == "1").unwrap_or(true),
+            fail_seen: false,
             next_update_check: 3.0,
             cli,
             toasts: vec![],
@@ -331,13 +338,7 @@ impl App {
     /// The folder everything is saved into: the drive root plus the optional sub-folder.
     /// Only plain folder names are used, so `..` or another drive letter can never escape the drive.
     fn dest_root(&self, d: &DriveInfo) -> PathBuf {
-        let mut p = d.mount.clone();
-        for c in std::path::Path::new(self.dest_dir.trim()).components() {
-            if let std::path::Component::Normal(x) = c {
-                p.push(x);
-            }
-        }
-        p
+        dest_root_for(&d.mount, &self.dest_dir)
     }
 
     /// A folder was picked or typed as a full path: select its drive and keep the part below it.
@@ -352,35 +353,6 @@ impl App {
             }
             None => self.toast(t, "Choose a folder on one of the listed drives", AMBER),
         }
-    }
-
-    /// Where this transfer will put its result, and a short note. Mirrors the engine's naming.
-    fn planned_destination(&self) -> Option<(String, Option<String>)> {
-        let d = self.sel_drive()?;
-        let text_src = self.source_text.trim().trim_matches('"');
-        if text_src.is_empty() {
-            return None;
-        }
-        let src = PathBuf::from(text_src);
-        if !src.exists() {
-            return None;
-        }
-        let name = src.file_name()?.to_string_lossy().into_owned();
-        let mount = self.dest_root(d);
-        if self.mode == Mode::Pack {
-            let base = if src.is_dir() { name } else { src.file_stem()?.to_string_lossy().into_owned() };
-            let mut p = mount.join(format!("{base}.zip"));
-            let mut n = 2;
-            while p.exists() {
-                p = mount.join(format!("{base} ({n}).zip"));
-                n += 1;
-            }
-            return Some((p.display().to_string(), Some("One .zip file. Open it in Explorer, or right-click and choose Extract all.".into())));
-        }
-        let dest = mount.join(&name);
-        let shown = if src.is_dir() { format!("{}\\", dest.display()) } else { dest.display().to_string() };
-        let note = if dest.exists() { Some("Already there: identical files are skipped, different ones are replaced.".to_string()) } else { None };
-        Some((shown, note))
     }
 
     fn running(&self) -> bool {
@@ -425,14 +397,10 @@ impl App {
         self.speed = 0.0;
         self.peak = 0.0;
         self.hist.clear();
-        self.last_sample_t = t;
-        self.last_sample_bytes = 0;
         self.finish_t = None;
         self.tip_shown = false;
-        self.eta_tr.clear();
         self.eta = Eta::Unknown;
         self.frac_est = 0.0;
-        self.last_eta_push = t;
         self.dest_shown = Some(root);
     }
 
@@ -477,16 +445,23 @@ impl App {
         }
 
         // update checks
+        let failed = matches!(*self.upd.lock().unwrap(), UpdateState::Failed(_));
+        if failed && !self.fail_seen {
+            self.fail_seen = true;
+            self.next_update_check = t + 15.0 * 60.0; // try again in 15 minutes instead of 6 hours
+        } else if !failed {
+            self.fail_seen = false;
+        }
         if self.auto_update && t >= self.next_update_check {
             self.next_update_check = t + 6.0 * 3600.0;
-            updater::check(self.upd.clone());
+            updater::check(self.upd.clone(), self.auto_download);
         }
 
         // hot-plug detection
-        if t - self.last_refresh > 2.5 && !self.bench_running() {
-            let first = self.last_refresh == 0.0;
-            self.last_refresh = t;
-            let new = drives::list();
+        let (generation, new) = self.watcher.snapshot();
+        if generation != self.drive_gen {
+            let first = self.drive_gen == 0;
+            self.drive_gen = generation;
             if !first {
                 for d in &new {
                     if d.removable && !self.drives.iter().any(|o| o.mount == d.mount) {
@@ -522,59 +497,47 @@ impl App {
             self.toast(t, "Source set from dropped item", ACCENT);
         }
 
-        // transfer sampling
+        // "Saves to" preview: filesystem checks run only while idle, and only when an input changed.
+        if !self.running() {
+            let key = format!("{}|{}|{:?}|{:?}", self.source_text, self.dest_dir, self.sel, self.mode);
+            if let Some((k, res)) = self.planned_shared.lock().unwrap().take() {
+                if k == key {
+                    self.planned = res;
+                    self.planned_key = k;
+                }
+            }
+            // The existence checks run on a worker thread: asking a slow or busy drive (or a dead
+            // network path) can block for seconds, and that must never freeze the window.
+            if key != self.planned_key && !self.planned_busy.load(Ordering::Relaxed) {
+                self.planned_busy.store(true, Ordering::Relaxed);
+                let (src, dd, mode) = (self.source_text.clone(), self.dest_dir.clone(), self.mode);
+                let mount = self.sel_drive().map(|d| d.mount.clone());
+                let (shared, busy) = (self.planned_shared.clone(), self.planned_busy.clone());
+                std::thread::spawn(move || {
+                    let res = mount.and_then(|m| compute_planned(&src, &dd, &m, mode));
+                    *shared.lock().unwrap() = Some((key, res));
+                    busy.store(false, Ordering::Relaxed);
+                });
+            }
+        }
+
+        // transfer progress: measured by the engine's own sampler thread, so the numbers stay right
+        // even if the window is slow to redraw
         if let Some(job) = self.job.clone() {
             let ph = job.phase();
-            if ph == Phase::Copying && !job.paused.load(Ordering::Relaxed) {
-                self.active_secs += dt;
-            }
             let b = job.bytes_done.load(Ordering::Relaxed);
-            if ph == Phase::Copying {
-                if job.paused.load(Ordering::Relaxed) {
-                    self.speed = 0.0;
-                    self.last_sample_t = t;
-                    self.last_sample_bytes = b;
-                } else if t - self.last_sample_t >= 0.15 {
-                    let inst = (b.saturating_sub(self.last_sample_bytes)) as f64 / 1e6 / (t - self.last_sample_t);
-                    self.speed += (inst as f32 - self.speed) * 0.5;
-                    self.peak = self.peak.max(self.speed);
-                    self.hist.push(self.speed);
-                    if self.hist.len() > 600 {
-                        self.hist.remove(0);
-                    }
-                    self.last_sample_t = t;
-                    self.last_sample_bytes = b;
-                }
-            } else {
-                self.speed = 0.0;
-            }
-            if ph == Phase::Copying && !job.paused.load(Ordering::Relaxed) && t - self.last_eta_push >= 0.25 {
-                self.last_eta_push = t;
-                self.eta_tr.push(t, job.big_done.load(Ordering::Relaxed), job.small_done.load(Ordering::Relaxed));
-            }
+            self.speed = job.speed();
+            self.peak = job.peak();
+            self.active_secs = job.active_secs();
+            self.frac_est = job.frac();
+            self.eta = *job.eta.lock().unwrap();
+            self.hist = job.hist.lock().unwrap().clone();
             if ph == Phase::Copying && !self.tip_shown && self.mode != Mode::Pack && job.small_total.load(Ordering::Relaxed) >= 3000 && self.sel_drive().map(|d| d.removable).unwrap_or(false) {
                 self.tip_shown = true;
                 self.toast(t, "Thousands of small files: Pack mode is usually much faster on USB", ACCENT);
             }
-            if ph == Phase::Copying {
-                self.eta = self.eta_tr.estimate(
-                    job.big_total.load(Ordering::Relaxed),
-                    job.big_done.load(Ordering::Relaxed),
-                    job.small_total.load(Ordering::Relaxed),
-                    job.small_done.load(Ordering::Relaxed),
-                    job.threads_used.load(Ordering::Relaxed) == 1,
-                );
-                // Progress is derived from the same model as the ETA, so ring, bar and time agree.
-                let base = 0.5 * (job.fraction() + job.file_fraction());
-                let est = match self.eta {
-                    Eta::Exact(e) if self.active_secs > 0.0 => (self.active_secs / (self.active_secs + e)) as f32,
-                    _ => base.min(0.1),
-                };
-                self.frac_est = self.frac_est.max(est.min(0.995));
-            } else if ph == Phase::Finished {
-                self.frac_est = 1.0;
-            }
             if ph != self.last_phase {
+                self.planned_key.clear(); // the result now exists: recompute the preview once
                 match ph {
                     Phase::Finished => {
                         self.finish_t = Some(t);
@@ -652,6 +615,7 @@ impl eframe::App for App {
         }
         s.set_string("unbuffered", if self.unbuffered { "1" } else { "0" }.into());
         s.set_string("autoupdate", if self.auto_update { "1" } else { "0" }.into());
+        s.set_string("autodl", if self.auto_download { "1" } else { "0" }.into());
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -717,9 +681,11 @@ fn draw_background(p: &egui::Painter, r: Rect) {
 }
 
 impl App {
-    fn update_available(&self) -> Option<updater::Release> {
+    /// A newer release, and whether it is already downloaded and ready to install.
+    fn update_available(&self) -> Option<(updater::Release, bool)> {
         match &*self.upd.lock().unwrap() {
-            UpdateState::Available(r) => Some(r.clone()),
+            UpdateState::Available(r) => Some((r.clone(), false)),
+            UpdateState::Ready(r, _) => Some((r.clone(), true)),
             _ => None,
         }
     }
@@ -767,10 +733,10 @@ impl App {
 
         // update / version footer
         let foot = Rect::from_min_size(pos2(r.left() + 12.0, r.bottom() - 58.0), vec2(r.width() - 24.0, 44.0));
-        if let Some(rel) = self.update_available() {
+        if let Some((rel, ready)) = self.update_available() {
             let resp = ui.interact(foot, Id::new("sidefoot"), Sense::click());
             p.rect_filled(foot, rr(R_CTRL), alpha(ACCENT, 0.14 + if resp.hovered() { 0.06 } else { 0.0 }));
-            p.text(foot.left_center() + vec2(14.0, -8.0), Align2::LEFT_CENTER, "Update available", bold_font(12.5), TEXT);
+            p.text(foot.left_center() + vec2(14.0, -8.0), Align2::LEFT_CENTER, if ready { "Update ready" } else { "Update available" }, bold_font(12.5), TEXT);
             p.text(foot.left_center() + vec2(14.0, 9.0), Align2::LEFT_CENTER, format!("Version {}", rel.version), FontId::proportional(11.0), DIM);
             if resp.clicked() {
                 self.goto(Page::Settings, t);
@@ -816,7 +782,30 @@ impl App {
                 banner(ui, |ui| {
                     ui.label(bold(format!("Downloading RustDrive {}", rel.version), 14.0, TEXT));
                     progress_bar(ui, ui.available_width(), 6.0, p, true, ui.input(|i| i.time));
-                    ui.label(text(format!("{:.0}%  -  the installer starts automatically and RustDrive restarts", p * 100.0), 12.0, DIM));
+                    ui.label(text(format!("{:.0}%  -  you can keep working; the download is verified before it is used", p * 100.0), 12.0, DIM));
+                });
+            }
+            UpdateState::Ready(rel, path) => {
+                ui.add_space(8.0);
+                banner(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        icons::icon(ui, Icon::Check, 18.0, GREEN);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(bold(format!("RustDrive {} is ready to install", rel.version), 14.0, TEXT));
+                            let busy = self.running() || self.bench_running();
+                            ui.label(text(if busy { "Downloaded and verified. Finish the current job, then restart to update.".to_string() } else { format!("You have {}. Downloaded and verified; RustDrive restarts for a few seconds.", updater::current_version()) }, 12.0, DIM));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let busy = self.running() || self.bench_running();
+                            if button(ui, Some(Icon::Refresh), "Restart & update", vec2(170.0, 34.0), true, !busy).clicked {
+                                updater::apply(self.upd.clone(), rel.clone(), path.clone());
+                            }
+                            if rel.page.starts_with("https://github.com/") && button(ui, None, "What's new", vec2(100.0, 34.0), false, true).clicked {
+                                let _ = std::process::Command::new("explorer").arg(&rel.page).spawn();
+                            }
+                        });
+                    });
                 });
             }
             _ => {}
@@ -1171,7 +1160,7 @@ impl App {
                             }
                         }
                     });
-                    match self.planned_destination() {
+                    match self.planned.clone() {
                         Some((path, note)) => {
                             ui.add(egui::Label::new(bold(format!("Saves to  {path}"), 12.5, TEXT)).wrap());
                             if let Some(n) = note {
@@ -1273,7 +1262,7 @@ impl App {
                     ui.set_width(lw - 42.0 - rs - 28.0);
                     let title = match phase {
                         Phase::Idle => "Ready to transfer",
-                        Phase::Scanning => "Scanning source",
+                        Phase::Scanning => if job.as_ref().map(|j| j.total_files.load(Ordering::Relaxed) > 0).unwrap_or(false) { "Preparing folders" } else { "Scanning source" },
                         Phase::Copying => if paused { "Paused" } else if self.mode == Mode::Pack { "Packing files" } else { "Copying files" },
                         Phase::Finished => "Transfer complete",
                         Phase::Cancelled => "Transfer cancelled",
@@ -1778,7 +1767,7 @@ impl App {
         heading(ui, "Devices", "Removable drives appear automatically when plugged in.", None);
         ui.spacing_mut().item_spacing.y = 14.0;
         if button(ui, Some(Icon::Refresh), "Refresh", vec2(120.0, 34.0), false, true).clicked {
-            self.drives = drives::list();
+            self.watcher.refresh();
         }
         let drives = self.drives.clone();
         for (i, d) in drives.iter().enumerate() {
@@ -1848,17 +1837,24 @@ impl App {
                 UpdateState::UpToDate => format!("RustDrive {} is the latest version.", updater::current_version()),
                 UpdateState::Available(r) => format!("Version {} is available.", r.version),
                 UpdateState::Downloading(r, p) => format!("Downloading {} ({:.0}%)", r.version, p * 100.0),
-                UpdateState::Failed(e) => e.clone(),
+                UpdateState::Ready(r, _) => format!("Version {} is downloaded and verified. Restart to install it.", r.version),
+                UpdateState::Failed(e) => format!("{e} (RustDrive will try again in a few minutes.)"),
             };
             ui.label(text(line, 13.0, if matches!(st, UpdateState::Failed(_)) { AMBER } else { DIM }));
             ui.checkbox(&mut self.auto_update, "Check for updates automatically");
+            ui.add_enabled(self.auto_update, egui::Checkbox::new(&mut self.auto_download, "Download updates in the background (you choose when to restart)"));
             ui.horizontal(|ui| {
                 if button(ui, Some(Icon::Refresh), "Check now", vec2(130.0, 34.0), false, !matches!(st, UpdateState::Checking | UpdateState::Downloading(..))).clicked {
-                    updater::check(self.upd.clone());
+                    updater::check(self.upd.clone(), self.auto_download);
                 }
                 if let UpdateState::Available(r) = &st {
                     if button(ui, Some(Icon::Download), "Update now", vec2(130.0, 34.0), true, !self.running()).clicked {
                         updater::install(self.upd.clone(), r.clone());
+                    }
+                }
+                if let UpdateState::Ready(r, path) = &st {
+                    if button(ui, Some(Icon::Refresh), "Restart & update", vec2(170.0, 34.0), true, !self.running() && !self.bench_running()).clicked {
+                        updater::apply(self.upd.clone(), r.clone(), path.clone());
                     }
                 }
             });
@@ -1953,4 +1949,46 @@ impl UiExt for Ui {
         self.data_mut(|d| d.insert_temp(id, st));
         r
     }
+}
+
+
+/// The folder everything is saved into: the drive root plus the optional sub-folder.
+/// Only plain folder names are used, so `..` or another drive letter can never escape the drive.
+fn dest_root_for(mount: &Path, dest_dir: &str) -> PathBuf {
+    let mut p = mount.to_path_buf();
+    for c in Path::new(dest_dir.trim()).components() {
+        if let std::path::Component::Normal(x) = c {
+            p.push(x);
+        }
+    }
+    p
+}
+
+/// Where a transfer will put its result, and a short note. Mirrors the engine's naming.
+/// Touches the filesystem, so it only ever runs on a worker thread.
+fn compute_planned(source_text: &str, dest_dir: &str, drive_mount: &Path, mode: Mode) -> Option<(String, Option<String>)> {
+    let text_src = source_text.trim().trim_matches('"');
+    if text_src.is_empty() {
+        return None;
+    }
+    let src = PathBuf::from(text_src);
+    if !src.exists() {
+        return None;
+    }
+    let name = src.file_name()?.to_string_lossy().into_owned();
+    let mount = dest_root_for(drive_mount, dest_dir);
+    if mode == Mode::Pack {
+        let base = if src.is_dir() { name } else { src.file_stem()?.to_string_lossy().into_owned() };
+        let mut p = mount.join(format!("{base}.zip"));
+        let mut n = 2;
+        while p.exists() {
+            p = mount.join(format!("{base} ({n}).zip"));
+            n += 1;
+        }
+        return Some((p.display().to_string(), Some("One .zip file. Open it in Explorer, or right-click and choose Extract all.".into())));
+    }
+    let dest = mount.join(&name);
+    let shown = if src.is_dir() { format!("{}\\", dest.display()) } else { dest.display().to_string() };
+    let note = if dest.exists() { Some("Already there: identical files are skipped, different ones are replaced.".to_string()) } else { None };
+    Some((shown, note))
 }

@@ -203,7 +203,7 @@ pub fn progress_bar(ui: &mut Ui, width: f32, h: f32, frac: f32, active: bool, t:
     }
 }
 
-/// Progress ring. The only element that glows, and only while active.
+/// Progress ring with rounded ends. The only element that glows, and only while active.
 pub fn ring(p: &Painter, c: Pos2, radius: f32, thick: f32, frac: f32, active: bool, _t: f64) {
     p.circle_stroke(c, radius, Stroke::new(thick, Color32::from_white_alpha(13)));
     if frac <= 0.001 {
@@ -212,17 +212,17 @@ pub fn ring(p: &Painter, c: Pos2, radius: f32, thick: f32, frac: f32, active: bo
     if active {
         glow(p, c, radius * 1.35, alpha(ACCENT, 0.10));
     }
-    let sweep = frac * 2.0 * PI;
     let start = -PI / 2.0;
-    let n = ((90.0 * frac).ceil() as usize).max(2);
+    let dir = |a: f32| vec2(a.cos(), a.sin());
+    let sweep = frac.min(1.0) * 2.0 * PI;
+    let n = ((160.0 * frac).ceil() as usize).max(24);
     let mut m = Mesh::default();
     for i in 0..=n {
         let k = i as f32 / n as f32;
         let a = start + sweep * k;
-        let col = accent(k * frac);
-        let d = vec2(a.cos(), a.sin());
-        m.colored_vertex(c + d * (radius - thick / 2.0), col);
-        m.colored_vertex(c + d * (radius + thick / 2.0), col);
+        let col = accent(k * frac.min(1.0));
+        m.colored_vertex(c + dir(a) * (radius - thick / 2.0), col);
+        m.colored_vertex(c + dir(a) * (radius + thick / 2.0), col);
     }
     for i in 0..n as u32 {
         let b = i * 2;
@@ -230,8 +230,9 @@ pub fn ring(p: &Painter, c: Pos2, radius: f32, thick: f32, frac: f32, active: bo
         m.add_triangle(b + 1, b + 3, b + 2);
     }
     p.add(Shape::mesh(m));
-    let tip = c + vec2((start + sweep).cos(), (start + sweep).sin()) * radius;
-    p.circle_filled(tip, thick / 2.0, accent(frac));
+    // round caps, so a small percentage reads as a clean rounded arc instead of a stub
+    p.circle_filled(c + dir(start) * radius, thick / 2.0, accent(0.0));
+    p.circle_filled(c + dir(start + sweep) * radius, thick / 2.0, accent(frac.min(1.0)));
 }
 
 /// Speedometer arc with needle. value in 0..=max.

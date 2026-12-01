@@ -18,7 +18,8 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use crate::eta::{Eta, EtaTracker};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -113,6 +114,13 @@ pub struct Shared {
     pub small_done: AtomicU64,
     /// The folder, file or archive this transfer produces on the target drive.
     pub result: Mutex<Option<PathBuf>>,
+    // Live measurements, written by the sampler thread so they stay right even when the UI is slow.
+    pub speed_bits: AtomicU32,
+    pub peak_bits: AtomicU32,
+    pub frac_bits: AtomicU32,
+    pub active_ms: AtomicU64,
+    pub hist: Mutex<Vec<f32>>,
+    pub eta: Mutex<Eta>,
 }
 
 impl Shared {
@@ -139,7 +147,28 @@ impl Shared {
             small_total: AtomicU64::new(0),
             small_done: AtomicU64::new(0),
             result: Mutex::new(None),
+            speed_bits: AtomicU32::new(0),
+            peak_bits: AtomicU32::new(0),
+            frac_bits: AtomicU32::new(0),
+            active_ms: AtomicU64::new(0),
+            hist: Mutex::new(Vec::new()),
+            eta: Mutex::new(Eta::Unknown),
         })
+    }
+
+    pub fn speed(&self) -> f32 {
+        f32::from_bits(self.speed_bits.load(Ordering::Relaxed))
+    }
+    pub fn peak(&self) -> f32 {
+        f32::from_bits(self.peak_bits.load(Ordering::Relaxed))
+    }
+    /// 0..1 progress from the same model as the ETA.
+    pub fn frac(&self) -> f32 {
+        f32::from_bits(self.frac_bits.load(Ordering::Relaxed))
+    }
+    /// Seconds spent actually transferring (pauses excluded).
+    pub fn active_secs(&self) -> f64 {
+        self.active_ms.load(Ordering::Relaxed) as f64 / 1000.0
     }
 
     pub fn phase(&self) -> Phase {
@@ -176,7 +205,76 @@ struct Job {
 }
 
 pub fn start(src: PathBuf, dest_root: PathBuf, free: Option<u64>, opts: Options, shared: Arc<Shared>) {
+    let s2 = shared.clone();
+    thread::spawn(move || sampler(s2));
     thread::spawn(move || run(src, dest_root, free, opts, shared));
+}
+
+/// Measures speed, time remaining and progress about every 150 ms, independent of the UI.
+/// (They used to be computed from UI frame times, so a stalled window produced nonsense such as
+/// an average far above the peak.)
+fn sampler(sh: Arc<Shared>) {
+    let mut tr = EtaTracker::default();
+    let mut last = Instant::now();
+    let mut last_bytes = 0u64;
+    let (mut speed, mut peak, mut frac) = (0f32, 0f32, 0f32);
+    loop {
+        thread::sleep(Duration::from_millis(150));
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f64().max(0.001);
+        last = now;
+        let bytes = sh.bytes_done.load(Ordering::Relaxed);
+        let paused = sh.paused.load(Ordering::Relaxed);
+        let mut done = false;
+        match sh.phase() {
+            Phase::Copying if !paused => {
+                sh.active_ms.fetch_add((dt * 1000.0) as u64, Ordering::Relaxed);
+                let inst = bytes.saturating_sub(last_bytes) as f64 / 1e6 / dt;
+                speed += (inst as f32 - speed) * 0.5;
+                peak = peak.max(speed);
+                last_bytes = bytes;
+                {
+                    let mut h = sh.hist.lock().unwrap();
+                    h.push(speed);
+                    if h.len() > 600 {
+                        h.remove(0);
+                    }
+                }
+                let (bt, bd) = (sh.big_total.load(Ordering::Relaxed), sh.big_done.load(Ordering::Relaxed));
+                let (st, sd) = (sh.small_total.load(Ordering::Relaxed), sh.small_done.load(Ordering::Relaxed));
+                tr.push(sh.started.elapsed().as_secs_f64(), bd, sd);
+                let eta = tr.estimate(bt, bd, st, sd, sh.threads_used.load(Ordering::Relaxed) == 1);
+                *sh.eta.lock().unwrap() = eta;
+                let active = sh.active_secs();
+                let base = 0.5 * (sh.fraction() + sh.file_fraction());
+                let est = match eta {
+                    Eta::Exact(e) if active > 0.0 => (active / (active + e)) as f32,
+                    _ => base.min(0.1),
+                };
+                frac = frac.max(est.min(0.995));
+            }
+            Phase::Copying => {
+                speed = 0.0;
+                last_bytes = bytes;
+            }
+            Phase::Finished => {
+                frac = 1.0;
+                speed = 0.0;
+                done = true;
+            }
+            Phase::Cancelled | Phase::Failed => {
+                speed = 0.0;
+                done = true;
+            }
+            _ => last_bytes = bytes,
+        }
+        sh.speed_bits.store(speed.to_bits(), Ordering::Relaxed);
+        sh.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+        sh.frac_bits.store(frac.to_bits(), Ordering::Relaxed);
+        if done {
+            break;
+        }
+    }
 }
 
 fn run(src: PathBuf, dest_root: PathBuf, free: Option<u64>, opts: Options, sh: Arc<Shared>) {

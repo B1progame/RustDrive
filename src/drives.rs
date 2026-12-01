@@ -1,4 +1,8 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 use sysinfo::Disks;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,4 +55,44 @@ pub fn list() -> Vec<DriveInfo> {
         .collect();
     v.sort_by_key(|d| (!d.removable, d.system, d.mount.clone()));
     v
+}
+
+/// Lists drives on a background thread. Asking Windows about a drive that is being written to at
+/// full speed can block for seconds, so this must never happen on the UI thread.
+pub struct Watcher {
+    data: Arc<Mutex<(u64, Vec<DriveInfo>)>>,
+    kick: Arc<AtomicBool>,
+}
+
+pub fn spawn_watcher() -> Watcher {
+    let data = Arc::new(Mutex::new((0u64, Vec::new())));
+    let kick = Arc::new(AtomicBool::new(false));
+    let (d2, k2) = (data.clone(), kick.clone());
+    thread::spawn(move || loop {
+        let v = list();
+        {
+            let mut g = d2.lock().unwrap();
+            g.0 += 1;
+            g.1 = v;
+        }
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(100));
+            if k2.swap(false, Ordering::Relaxed) {
+                break;
+            }
+        }
+    });
+    Watcher { data, kick }
+}
+
+impl Watcher {
+    /// (generation, drives): the generation changes with every completed scan.
+    pub fn snapshot(&self) -> (u64, Vec<DriveInfo>) {
+        let g = self.data.lock().unwrap();
+        (g.0, g.1.clone())
+    }
+    /// Ask for a fresh scan soon.
+    pub fn refresh(&self) {
+        self.kick.store(true, Ordering::Relaxed);
+    }
 }
